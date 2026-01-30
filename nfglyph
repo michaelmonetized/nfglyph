@@ -1,0 +1,331 @@
+#!/Users/michael/.bun/bin/bun
+/**
+ * Nerd Font Glyph Picker TUI
+ * Vim motions, raw ANSI, full Unicode PUA ranges
+ */
+
+const ESC = "\x1b";
+const CSI = `${ESC}[`;
+
+// ANSI helpers
+const ansi = {
+  clear: `${CSI}2J${CSI}H`,
+  hideCursor: `${CSI}?25l`,
+  showCursor: `${CSI}?25h`,
+  moveTo: (x: number, y: number) => `${CSI}${y + 1};${x + 1}H`,
+  bold: `${CSI}1m`,
+  reset: `${CSI}0m`,
+  inverse: `${CSI}7m`,
+  dim: `${CSI}2m`,
+  fg: (n: number) => `${CSI}38;5;${n}m`,
+  bg: (n: number) => `${CSI}48;5;${n}m`,
+  altBuffer: `${CSI}?1049h`,
+  mainBuffer: `${CSI}?1049l`,
+};
+
+// Unicode ranges: Emojis first, then Nerd Font PUA
+const RANGES: [number, number, string][] = [
+  // Emojis
+  [0x2600, 0x26ff, "Misc Symbols"],
+  [0x2700, 0x27bf, "Dingbats"],
+  [0x1f300, 0x1f5ff, "Misc Pictographs"],
+  [0x1f600, 0x1f64f, "Emoticons"],
+  [0x1f680, 0x1f6ff, "Transport/Map"],
+  [0x1f900, 0x1f9ff, "Supplemental Pictographs"],
+  [0x1fa00, 0x1fa6f, "Chess/Cards"],
+  [0x1fa70, 0x1faff, "Symbols Extended"],
+  // Nerd Fonts PUA
+  [0xe000, 0xf8ff, "BMP Private Use Area"],
+  [0xf0000, 0xf1af0, "Supplementary PUA (Material+)"],
+];
+
+interface Glyph {
+  char: string;
+  cp: number;
+}
+
+function getAllGlyphs(): Glyph[] {
+  const glyphs: Glyph[] = [];
+  for (const [start, end] of RANGES) {
+    for (let cp = start; cp <= end; cp++) {
+      try {
+        glyphs.push({ char: String.fromCodePoint(cp), cp });
+      } catch {}
+    }
+  }
+  return glyphs;
+}
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    const proc = Bun.spawn(["pbcopy"], { stdin: "pipe" });
+    proc.stdin.write(text);
+    proc.stdin.end();
+    await proc.exited;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function write(s: string) {
+  Bun.write(Bun.stdout, s);
+}
+
+function getTermSize(): { cols: number; rows: number } {
+  // Try multiple methods to get terminal size
+  if (process.stdout.columns && process.stdout.rows) {
+    return { cols: process.stdout.columns, rows: process.stdout.rows };
+  }
+  // Fallback: use tput via sync exec
+  try {
+    const cols = parseInt(Bun.spawnSync(["tput", "cols"]).stdout.toString().trim()) || 80;
+    const rows = parseInt(Bun.spawnSync(["tput", "lines"]).stdout.toString().trim()) || 24;
+    return { cols, rows };
+  } catch {
+    return { cols: 80, rows: 24 };
+  }
+}
+
+async function main() {
+  const glyphs = getAllGlyphs();
+  let selected = 0;
+  let scrollOffset = 0;
+  let message = "";
+  let messageTicks = 0;
+  let searchMode = false;
+  let searchQuery = "";
+  let filteredIndices: number[] = glyphs.map((_, i) => i);
+
+  const cellWidth = 5;  // Extra width for double-width emojis
+  const cellHeight = 2;
+
+  // Enter raw mode
+  try {
+    process.stdin.setRawMode(true);
+  } catch {}
+  process.stdin.resume();
+  process.stdin.setEncoding("utf8");
+
+  write(ansi.altBuffer + ansi.hideCursor + ansi.clear);
+
+  const cleanup = () => {
+    write(ansi.showCursor + ansi.mainBuffer);
+    try {
+      process.stdin.setRawMode(false);
+    } catch {}
+    process.exit(0);
+  };
+
+  process.on("SIGINT", cleanup);
+  process.on("SIGTERM", cleanup);
+
+  let renderFn: () => Promise<void>;
+
+  process.on("SIGWINCH", () => {
+    renderFn?.();
+  });
+
+  const render = async () => {
+    const { cols, rows } = getTermSize();
+    const gridCols = Math.max(1, Math.floor((cols - 2) / cellWidth));
+    const contentHeight = rows - 3;  // footer takes 2 rows
+    const visibleRows = Math.max(1, Math.floor(contentHeight / cellHeight));
+
+    let buf = ansi.clear;
+
+    // Search bar (row 0)
+    if (searchMode) {
+      buf += ansi.moveTo(1, 0) + ansi.fg(3) + `/${searchQuery}_` + ansi.reset;
+    } else if (searchQuery) {
+      buf += ansi.moveTo(1, 0) + ansi.dim + `filter: ${searchQuery}` + ansi.reset;
+    }
+
+    // Filter
+    if (searchQuery && !searchMode) {
+      // Already filtered
+    } else if (searchQuery) {
+      const q = searchQuery.toLowerCase();
+      filteredIndices = [];
+      for (let i = 0; i < glyphs.length; i++) {
+        const hex = glyphs[i].cp.toString(16).toLowerCase();
+        if (hex.includes(q) || `u+${hex}`.includes(q)) {
+          filteredIndices.push(i);
+        }
+      }
+    } else {
+      filteredIndices = glyphs.map((_, i) => i);
+    }
+
+    if (filteredIndices.length === 0) {
+      buf += ansi.moveTo(1, 1) + "No matches";
+    } else {
+      selected = Math.max(0, Math.min(selected, filteredIndices.length - 1));
+
+      const selectedRow = Math.floor(selected / gridCols);
+      if (selectedRow < scrollOffset) {
+        scrollOffset = selectedRow;
+      } else if (selectedRow >= scrollOffset + visibleRows) {
+        scrollOffset = selectedRow - visibleRows + 1;
+      }
+
+      const startY = 1;
+      for (let row = 0; row < visibleRows; row++) {
+        const actualRow = row + scrollOffset;
+        for (let col = 0; col < gridCols; col++) {
+          const idx = actualRow * gridCols + col;
+          if (idx >= filteredIndices.length) break;
+
+          const glyphIdx = filteredIndices[idx];
+          const { char } = glyphs[glyphIdx];
+
+          const x = 1 + col * cellWidth;
+          const y = startY + row * cellHeight;
+
+          if (y >= rows - 2) break;
+
+          const isSelected = idx === selected;
+          buf += ansi.moveTo(x, y);
+          if (isSelected) {
+            buf += ansi.inverse + ` ${char} ` + ansi.reset;
+          } else {
+            buf += ` ${char} `;
+          }
+        }
+      }
+    }
+
+    // Footer
+    const footerY = rows - 2;
+    if (filteredIndices.length > 0 && selected < filteredIndices.length) {
+      const glyphIdx = filteredIndices[selected];
+      const { char, cp } = glyphs[glyphIdx];
+      const hex = cp.toString(16).toUpperCase().padStart(4, "0");
+      const info = ` ${char}  U+${hex}  [${selected + 1}/${filteredIndices.length}]`;
+      buf += ansi.moveTo(1, footerY) + ansi.bold + info + ansi.reset;
+    }
+
+    // Message
+    if (message && messageTicks > 0) {
+      const msgX = Math.max(0, Math.floor((cols - message.length) / 2));
+      buf += ansi.moveTo(msgX, footerY - 1) + ansi.fg(2) + ansi.bold + message + ansi.reset;
+      messageTicks--;
+    }
+
+    // Help
+    const help = " hjkl 0$ gg/G ^d/^u /:search <CR>:copy q:quit ";
+    const helpX = Math.max(0, Math.floor((cols - help.length) / 2));
+    buf += ansi.moveTo(helpX, rows - 1) + ansi.dim + help + ansi.reset;
+
+    write(buf);
+  };
+
+  renderFn = render;
+  await render();
+
+  let ggPending = false;
+
+  const handleInput = async (chunk: string | Buffer) => {
+    const input = typeof chunk === "string" ? chunk : chunk.toString();
+    const { cols } = getTermSize();
+    const gridCols = Math.max(1, Math.floor((cols - 2) / cellWidth));
+    const contentHeight = (getTermSize()).rows - 4;
+    const visibleRows = Math.max(1, Math.floor(contentHeight / cellHeight));
+    const halfPage = Math.floor(visibleRows / 2) * gridCols;
+
+    if (searchMode) {
+      if (input === "\x1b" || input === "\x03") {
+        searchMode = false;
+        searchQuery = "";
+        selected = 0;
+        scrollOffset = 0;
+      } else if (input === "\r" || input === "\n") {
+        searchMode = false;
+      } else if (input === "\x7f" || input === "\b") {
+        searchQuery = searchQuery.slice(0, -1);
+        selected = 0;
+        scrollOffset = 0;
+      } else if (input.length === 1 && input >= " " && input <= "~") {
+        searchQuery += input;
+        selected = 0;
+        scrollOffset = 0;
+      }
+    } else {
+      if (input === "q" || input === "\x03") {
+        cleanup();
+        return;
+      } else if (input === "/") {
+        searchMode = true;
+        searchQuery = "";
+      } else if (input === "\x1b" || input === "\x1b\x1b") {
+        searchQuery = "";
+        selected = 0;
+        scrollOffset = 0;
+        ggPending = false;
+      } else if (input === "h") {
+        if (selected > 0) selected--;
+        ggPending = false;
+      } else if (input === "l") {
+        if (selected < filteredIndices.length - 1) selected++;
+        ggPending = false;
+      } else if (input === "k") {
+        if (selected >= gridCols) selected -= gridCols;
+        ggPending = false;
+      } else if (input === "j") {
+        const nextRow = selected + gridCols;
+        if (nextRow < filteredIndices.length) selected = nextRow;
+        ggPending = false;
+      } else if (input === "0") {
+        const currentRow = Math.floor(selected / gridCols);
+        selected = currentRow * gridCols;
+        ggPending = false;
+      } else if (input === "$") {
+        const currentRow = Math.floor(selected / gridCols);
+        const rowEnd = Math.min((currentRow + 1) * gridCols - 1, filteredIndices.length - 1);
+        selected = rowEnd;
+        ggPending = false;
+      } else if (input === "g") {
+        if (ggPending) {
+          selected = 0;
+          scrollOffset = 0;
+          ggPending = false;
+        } else {
+          ggPending = true;
+        }
+      } else if (input === "G") {
+        selected = filteredIndices.length - 1;
+        ggPending = false;
+      } else if (input === "\x04") {
+        selected = Math.min(filteredIndices.length - 1, selected + halfPage);
+        ggPending = false;
+      } else if (input === "\x15") {
+        selected = Math.max(0, selected - halfPage);
+        ggPending = false;
+      } else if (input === "\r" || input === "\n") {
+        if (filteredIndices.length > 0) {
+          const glyphIdx = filteredIndices[selected];
+          const { char, cp } = glyphs[glyphIdx];
+          const hex = cp.toString(16).toUpperCase().padStart(4, "0");
+          if (await copyToClipboard(char)) {
+            message = `Copied: ${char} (U+${hex})`;
+            messageTicks = 15;
+          }
+        }
+        ggPending = false;
+      } else {
+        ggPending = false;
+      }
+    }
+
+    await render();
+  };
+
+  process.stdin.on("data", handleInput);
+  process.stdin.on("end", cleanup);
+  process.stdin.on("error", cleanup);
+
+  // Keep alive
+  await new Promise(() => {});
+}
+
+main();
