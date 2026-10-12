@@ -7,6 +7,13 @@
 import { readFileSync, existsSync } from "fs";
 import { join, dirname } from "path";
 
+const VERSION = "0.1.1";
+
+if (process.argv.includes("--version")) {
+  console.log(VERSION);
+  process.exit(0);
+}
+
 const ESC = "\x1b";
 const CSI = `${ESC}[`;
 
@@ -109,7 +116,14 @@ async function copyToClipboard(text: string): Promise<boolean> {
       // Check if command exists
       const check = Bun.spawnSync(["which", cmd[0]]);
       if (check.exitCode === 0) {
-        const proc = Bun.spawn(cmd, { stdin: "pipe" });
+        // stdout and stderr must not be the popup tty. wl-copy forks a
+        // clipboard daemon that inherits them, and tmux will not close the
+        // popup until every fd on that tty is gone.
+        const proc = Bun.spawn(cmd, {
+          stdin: "pipe",
+          stdout: "ignore",
+          stderr: "ignore",
+        });
         proc.stdin.write(text);
         proc.stdin.end();
         await proc.exited;
@@ -176,19 +190,17 @@ async function main() {
   const cleanup = () => {
     if (cleanedUp) return;
     cleanedUp = true;
-
-    write(ansi.showCursor + ansi.mainBuffer);
+    try {
+      process.stdout.write(ansi.showCursor + ansi.mainBuffer);
+    } catch {}
     try {
       process.stdin.setRawMode(false);
     } catch {}
-    if (handleInput) process.stdin.off("data", handleInput);
-    process.stdin.off("end", cleanup);
-    process.stdin.off("error", cleanup);
-    process.off("SIGINT", cleanup);
-    process.off("SIGTERM", cleanup);
-    process.off("SIGWINCH", handleResize);
-    process.stdin.pause();
+    try {
+      process.stdin.pause();
+    } catch {}
     resolveMain();
+    process.exit(0);
   };
 
   process.on("SIGINT", cleanup);
@@ -307,10 +319,25 @@ async function main() {
 
   let ggPending = false;
 
+  const wantsQuit = (input: string) =>
+    input === "q" ||
+    input === "Q" ||
+    input === "\x03" ||
+    input === "\x1b[113u" ||
+    input === "\x1b[113;1u" ||
+    input === "\x1b[81u" ||
+    input === "\x1b[81;1u" ||
+    input === "\x1b[27;1;113~" ||
+    input === "\x1b[27;1;81~";
+
   handleInput = async (chunk: string | Buffer) => {
     if (cleanedUp) return;
 
     const input = typeof chunk === "string" ? chunk : chunk.toString();
+    if (wantsQuit(input)) {
+      cleanup();
+      return;
+    }
     const { cols } = getTermSize();
     const gridCols = Math.max(1, Math.floor((cols - 2) / cellWidth));
     const contentHeight = (getTermSize()).rows - 4;
@@ -318,7 +345,7 @@ async function main() {
     const halfPage = Math.floor(visibleRows / 2) * gridCols;
 
     if (searchMode) {
-      if (input === "\x1b" || input === "\x03") {
+      if (input === "\x1b") {
         searchMode = false;
         searchQuery = "";
         filterGlyphs();
@@ -341,10 +368,7 @@ async function main() {
         scrollOffset = 0;
       }
     } else {
-      if (input.includes("q") || input === "\x03") {
-        cleanup();
-        return;
-      } else if (input === "/") {
+      if (input === "/") {
         searchMode = true;
       } else if (input === "\x1b" || input === "\x1b\x1b") {
         searchQuery = "";
