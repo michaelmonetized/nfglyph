@@ -6,22 +6,22 @@ A fast TUI glyph picker for Nerd Fonts and emojis. Built with Bun and raw ANSI e
 
 ## Features
 
-- **15k+ glyphs** - System emojis + full Nerd Font Private Use Area
+- **50k+ glyphs** - Unicode symbols, system emojis, and full Nerd Font Private Use Area
 - **Vim motions** - `hjkl`, `gg`/`G`, `0`/`$`, `Ctrl-d`/`Ctrl-u`
-- **Fuzzy search** - Filter by hex codepoint (`/e0b0` for powerline)
-- **Instant copy** - Press Enter to copy glyph to clipboard
+- **Fuzzy name & hex search** - Filter by glyph name (`/arrow`, `/fa`) or hex codepoint (`/e0b0`, `/u+e0b0`)
+- **Instant copy** - Press `Enter` to copy the glyph or `y` to copy its hex codepoint
 - **Zero dependencies** - Just Bun
 
 ## Install
 
 ```bash
 # Clone
-git clone https://github.com/YOURUSER/nfglyph.git
+git clone https://github.com/michaelmonetized/nfglyph.git
 cd nfglyph
 
 # Make executable and link to PATH
 chmod +x nfglyph
-ln -s $(pwd)/nfglyph ~/.local/bin/nfglyph
+ln -sf "$PWD/nfglyph" ~/.local/bin/nfglyph
 ```
 
 Requires [Bun](https://bun.sh) runtime.
@@ -29,8 +29,12 @@ Requires [Bun](https://bun.sh) runtime.
 ## Usage
 
 ```bash
-nfglyph
+nfglyph              # Open interactive glyph picker
+nfglyph --help       # Show CLI options and keybindings (-h)
+nfglyph --version    # Print version (-V)
 ```
+
+Set `NFGLYPH_DATA=/path/to/glyphs.json` to load a custom glyph catalog instead of the bundled `.nfglyph-data/glyphs.json`.
 
 ### Keybindings
 
@@ -43,10 +47,11 @@ nfglyph
 | `G` | Jump to bottom |
 | `Ctrl-d` | Half page down |
 | `Ctrl-u` | Half page up |
-| `/` | Search by hex codepoint |
+| `/` | Fuzzy search by name or hex codepoint (`u+XXXX`) |
 | `Enter` | Copy glyph to clipboard |
-| `Esc` | Clear search |
-| `q` | Quit |
+| `y` | Copy hex codepoint to clipboard |
+| `Esc` | Exit search / clear filter |
+| `q` / `Ctrl-c` | Quit |
 
 ## tmux Integration
 

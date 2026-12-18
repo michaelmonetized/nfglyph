@@ -1,17 +1,58 @@
 #!/usr/bin/env bun
 /**
  * Nerd Font Glyph Picker TUI
- * Vim motions, fuzzy search by name, raw ANSI
+ * Vim motions, fuzzy search by name or hex codepoint, raw ANSI
  */
 
-import { readFileSync, existsSync } from "fs";
-import { join, dirname } from "path";
+import {
+  VERSION,
+  clampSelection,
+  copyToClipboard,
+  filterGlyphs as filterGlyphList,
+  loadGlyphs,
+  parseCliArgs,
+  shouldQuit,
+  type Glyph,
+} from "./lib/core.ts";
 
-const VERSION = "0.1.1";
+function usage(): string {
+  return [
+    `nfglyph ${VERSION} - Nerd Font & Unicode glyph picker TUI`,
+    "",
+    "Usage: nfglyph [options]",
+    "",
+    "Options:",
+    "  -h, --help      Show this help and exit",
+    "  -V, --version   Print version and exit",
+    "",
+    "Environment:",
+    "  NFGLYPH_DATA    Optional path to a glyphs.json file",
+    "",
+    "Keybindings:",
+    "  h/j/k/l         Navigate grid",
+    "  0 / $           Start / end of row",
+    "  gg / G          Jump to top / bottom",
+    "  Ctrl-d / Ctrl-u Half page down / up",
+    "  /               Fuzzy search by name or hex codepoint (u+XXXX)",
+    "  Enter           Copy glyph character to clipboard",
+    "  y               Copy hex codepoint to clipboard",
+    "  Esc             Exit search / clear filter",
+    "  q / Ctrl-c      Quit",
+  ].join("\n");
+}
 
-if (process.argv.includes("--version")) {
+const cli = parseCliArgs(process.argv.slice(2));
+if (cli.action === "version") {
   console.log(VERSION);
   process.exit(0);
+}
+if (cli.action === "help") {
+  console.log(usage());
+  process.exit(0);
+}
+if (cli.action === "error") {
+  console.error(cli.message);
+  process.exit(2);
 }
 
 const ESC = "\x1b";
@@ -33,109 +74,6 @@ const ansi = {
   mainBuffer: `${CSI}?1049l`,
 };
 
-interface Glyph {
-  name: string;
-  char: string;
-  code: string;
-  cp: number;
-}
-
-// Load glyph data from JSON
-function loadGlyphs(): Glyph[] {
-  const dataPath = join(dirname(process.argv[1]), ".nfglyph-data", "glyphs.json");
-  
-  if (!existsSync(dataPath)) {
-    console.error("Glyph data not found at", dataPath);
-    console.error("Run: curl -s https://raw.githubusercontent.com/ryanoasis/nerd-fonts/master/glyphnames.json > ~/.nfglyph-data/glyphs.json");
-    process.exit(1);
-  }
-
-  const data = JSON.parse(readFileSync(dataPath, "utf-8"));
-  const glyphs: Glyph[] = [];
-
-  for (const [name, info] of Object.entries(data)) {
-    if (name === "METADATA") continue;
-    const { char, code } = info as { char: string; code: string };
-    glyphs.push({
-      name,
-      char,
-      code,
-      cp: parseInt(code, 16),
-    });
-  }
-
-  // Sort by name
-  glyphs.sort((a, b) => a.name.localeCompare(b.name));
-  return glyphs;
-}
-
-// Simple fuzzy match - checks if all query chars appear in order
-function fuzzyMatch(query: string, target: string): { match: boolean; score: number } {
-  const q = query.toLowerCase();
-  const t = target.toLowerCase();
-  
-  if (q.length === 0) return { match: true, score: 0 };
-  
-  let qi = 0;
-  let score = 0;
-  let lastMatchIdx = -1;
-  
-  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
-    if (t[ti] === q[qi]) {
-      // Bonus for consecutive matches
-      if (lastMatchIdx === ti - 1) score += 10;
-      // Bonus for word boundary matches
-      if (ti === 0 || t[ti - 1] === "_" || t[ti - 1] === "-") score += 5;
-      score += 1;
-      lastMatchIdx = ti;
-      qi++;
-    }
-  }
-  
-  if (qi === q.length) {
-    // Bonus for shorter targets (more precise match)
-    score += Math.max(0, 50 - t.length);
-    // Bonus for exact prefix match
-    if (t.startsWith(q)) score += 20;
-    return { match: true, score };
-  }
-  
-  return { match: false, score: 0 };
-}
-
-async function copyToClipboard(text: string): Promise<boolean> {
-  const commands = [
-    ["pbcopy"],
-    ["wl-copy"],
-    ["xclip", "-selection", "clipboard"],
-    ["xsel", "--clipboard", "--input"],
-  ];
-
-  for (const cmd of commands) {
-    try {
-      // Check if command exists
-      const check = Bun.spawnSync(["which", cmd[0]]);
-      if (check.exitCode === 0) {
-        // stdout and stderr must not be the popup tty. wl-copy forks a
-        // clipboard daemon that inherits them, and tmux will not close the
-        // popup until every fd on that tty is gone.
-        const proc = Bun.spawn(cmd, {
-          stdin: "pipe",
-          stdout: "ignore",
-          stderr: "ignore",
-        });
-        proc.stdin.write(text);
-        proc.stdin.end();
-        await proc.exited;
-        return true;
-      }
-    } catch {
-      // Continue to the next clipboard tool if this one fails
-    }
-  }
-  return false;
-}
-
 function write(s: string) {
   process.stdout.write(s);
 }
@@ -145,8 +83,8 @@ function getTermSize(): { cols: number; rows: number } {
     return { cols: process.stdout.columns, rows: process.stdout.rows };
   }
   try {
-    const cols = parseInt(Bun.spawnSync(["tput", "cols"]).stdout.toString().trim()) || 80;
-    const rows = parseInt(Bun.spawnSync(["tput", "lines"]).stdout.toString().trim()) || 24;
+    const cols = parseInt(Bun.spawnSync(["tput", "cols"]).stdout.toString().trim(), 10) || 80;
+    const rows = parseInt(Bun.spawnSync(["tput", "lines"]).stdout.toString().trim(), 10) || 24;
     return { cols, rows };
   } catch {
     return { cols: 80, rows: 24 };
@@ -154,7 +92,14 @@ function getTermSize(): { cols: number; rows: number } {
 }
 
 async function main() {
-  const allGlyphs = loadGlyphs();
+  let allGlyphs: Glyph[];
+  try {
+    allGlyphs = loadGlyphs(process.argv[1] || import.meta.path, process.env.NFGLYPH_DATA);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
+
   let selected = 0;
   let scrollOffset = 0;
   let message = "";
@@ -207,31 +152,10 @@ async function main() {
   process.on("SIGTERM", cleanup);
   process.on("SIGWINCH", handleResize);
 
-  const filterGlyphs = () => {
-    if (!searchQuery) {
-      filteredGlyphs = [...allGlyphs];
-      return;
-    }
-
-    const q = searchQuery.toLowerCase();
-    
-    // Check if it's a hex code search (u+XXXX or just XXXX)
-    const hexMatch = q.match(/^(?:u\+)?([0-9a-f]+)$/i);
-    if (hexMatch) {
-      const searchCode = hexMatch[1].toLowerCase();
-      filteredGlyphs = allGlyphs.filter(g => 
-        g.code.toLowerCase().includes(searchCode)
-      );
-      return;
-    }
-
-    // Fuzzy name search
-    const scored = allGlyphs
-      .map(g => ({ glyph: g, ...fuzzyMatch(q, g.name) }))
-      .filter(r => r.match)
-      .sort((a, b) => b.score - a.score);
-    
-    filteredGlyphs = scored.map(r => r.glyph);
+  const applyFilter = () => {
+    filteredGlyphs = filterGlyphList(allGlyphs, searchQuery);
+    selected = clampSelection(0, filteredGlyphs.length);
+    scrollOffset = 0;
   };
 
   const render = async () => {
@@ -246,15 +170,25 @@ async function main() {
     if (searchMode) {
       buf += ansi.moveTo(1, 0) + ansi.fg(3) + `/${searchQuery}_` + ansi.reset;
     } else if (searchQuery) {
-      buf += ansi.moveTo(1, 0) + ansi.dim + `filter: "${searchQuery}" (${filteredGlyphs.length} results)` + ansi.reset;
+      buf +=
+        ansi.moveTo(1, 0) +
+        ansi.dim +
+        `filter: "${searchQuery}" (${filteredGlyphs.length} results)` +
+        ansi.reset;
     } else {
-      buf += ansi.moveTo(1, 0) + ansi.dim + `${allGlyphs.length} glyphs - press / to search` + ansi.reset;
+      buf +=
+        ansi.moveTo(1, 0) +
+        ansi.dim +
+        `${allGlyphs.length} glyphs - press / to search` +
+        ansi.reset;
     }
 
     if (filteredGlyphs.length === 0) {
+      selected = 0;
+      scrollOffset = 0;
       buf += ansi.moveTo(1, 2) + "No matches";
     } else {
-      selected = Math.max(0, Math.min(selected, filteredGlyphs.length - 1));
+      selected = clampSelection(selected, filteredGlyphs.length);
 
       const selectedRow = Math.floor(selected / gridCols);
       if (selectedRow < scrollOffset) {
@@ -294,7 +228,6 @@ async function main() {
       const { char, name, code } = filteredGlyphs[selected];
       const hex = code.toUpperCase().padStart(4, "0");
       const info = ` ${char}  ${name}  U+${hex}  [${selected + 1}/${filteredGlyphs.length}]`;
-      // Truncate if too long
       const truncInfo = info.length > cols - 2 ? info.slice(0, cols - 5) + "..." : info;
       buf += ansi.moveTo(1, footerY) + ansi.bold + truncInfo + ansi.reset;
     }
@@ -319,62 +252,42 @@ async function main() {
 
   let ggPending = false;
 
-  const wantsQuit = (input: string) =>
-    input === "q" ||
-    input === "Q" ||
-    input === "\x03" ||
-    input === "\x1b[113u" ||
-    input === "\x1b[113;1u" ||
-    input === "\x1b[81u" ||
-    input === "\x1b[81;1u" ||
-    input === "\x1b[27;1;113~" ||
-    input === "\x1b[27;1;81~";
-
   handleInput = async (chunk: string | Buffer) => {
     if (cleanedUp) return;
 
     const input = typeof chunk === "string" ? chunk : chunk.toString();
-    if (wantsQuit(input)) {
+    if (shouldQuit(input, searchMode)) {
       cleanup();
       return;
     }
-    const { cols } = getTermSize();
+
+    const { cols, rows } = getTermSize();
     const gridCols = Math.max(1, Math.floor((cols - 2) / cellWidth));
-    const contentHeight = (getTermSize()).rows - 4;
+    const contentHeight = rows - 4;
     const visibleRows = Math.max(1, Math.floor(contentHeight / cellHeight));
-    const halfPage = Math.floor(visibleRows / 2) * gridCols;
+    const halfPage = Math.max(1, Math.floor(visibleRows / 2)) * gridCols;
 
     if (searchMode) {
       if (input === "\x1b") {
         searchMode = false;
         searchQuery = "";
-        filterGlyphs();
-        selected = 0;
-        scrollOffset = 0;
+        applyFilter();
       } else if (input === "\r" || input === "\n") {
         searchMode = false;
-        filterGlyphs();
-        selected = 0;
-        scrollOffset = 0;
+        applyFilter();
       } else if (input === "\x7f" || input === "\b") {
         searchQuery = searchQuery.slice(0, -1);
-        filterGlyphs();
-        selected = 0;
-        scrollOffset = 0;
+        applyFilter();
       } else if (input.length === 1 && input >= " " && input <= "~") {
         searchQuery += input;
-        filterGlyphs();
-        selected = 0;
-        scrollOffset = 0;
+        applyFilter();
       }
     } else {
       if (input === "/") {
         searchMode = true;
       } else if (input === "\x1b" || input === "\x1b\x1b") {
         searchQuery = "";
-        filterGlyphs();
-        selected = 0;
-        scrollOffset = 0;
+        applyFilter();
         ggPending = false;
       } else if (input === "h") {
         if (selected > 0) selected--;
@@ -410,15 +323,15 @@ async function main() {
         selected = filteredGlyphs.length - 1;
         ggPending = false;
       } else if (input === "\x04") {
-        selected = Math.min(filteredGlyphs.length - 1, selected + halfPage);
+        selected = selected + halfPage;
         ggPending = false;
       } else if (input === "\x15") {
-        selected = Math.max(0, selected - halfPage);
+        selected = selected - halfPage;
         ggPending = false;
       } else if (input === "\r" || input === "\n") {
-        // Copy glyph character
+        selected = clampSelection(selected, filteredGlyphs.length);
         if (filteredGlyphs.length > 0) {
-          const { char, name, code } = filteredGlyphs[selected];
+          const { char, name } = filteredGlyphs[selected];
           if (await copyToClipboard(char)) {
             message = `Copied: ${char} (${name})`;
             messageTicks = 15;
@@ -426,7 +339,7 @@ async function main() {
         }
         ggPending = false;
       } else if (input === "y") {
-        // Copy hex code
+        selected = clampSelection(selected, filteredGlyphs.length);
         if (filteredGlyphs.length > 0) {
           const { code } = filteredGlyphs[selected];
           const hex = code.toUpperCase();
@@ -439,6 +352,7 @@ async function main() {
       } else {
         ggPending = false;
       }
+      selected = clampSelection(selected, filteredGlyphs.length);
     }
 
     await render();
@@ -448,7 +362,6 @@ async function main() {
   process.stdin.on("end", cleanup);
   process.stdin.on("error", cleanup);
 
-  // Keep alive
   await keepAlive;
 }
 
