@@ -14,6 +14,25 @@ export interface Glyph {
   char: string;
   code: string;
   cp: number;
+  /** Lowercased name for search; shares `name` when already lowercase. */
+  nameLower?: string;
+  /** Lowercased hex code for search; shares `code` when already lowercase. */
+  codeLower?: string;
+}
+
+function lowerKey(value: string): string {
+  const lower = value.toLowerCase();
+  return lower === value ? value : lower;
+}
+
+function glyphNameKey(glyph: Glyph): string {
+  const cached = glyph.nameLower;
+  return cached !== undefined ? cached : lowerKey(glyph.name);
+}
+
+function glyphCodeKey(glyph: Glyph): string {
+  const cached = glyph.codeLower;
+  return cached !== undefined ? cached : lowerKey(glyph.code);
 }
 
 export interface FuzzyMatchResult {
@@ -156,6 +175,8 @@ export function parseGlyphData(raw: unknown): Glyph[] {
       char,
       code,
       cp: parseInt(code, 16),
+      nameLower: lowerKey(name),
+      codeLower: lowerKey(code),
     });
   }
 
@@ -173,38 +194,68 @@ export function loadGlyphs(
   return parseGlyphData(raw);
 }
 
-// Simple fuzzy match - checks if all query chars appear in order
-export function fuzzyMatch(query: string, target: string): FuzzyMatchResult {
-  const q = query.toLowerCase();
-  const t = target.toLowerCase();
+function fuzzyScorePrepared(q: string, t: string): number {
+  const qLen = q.length;
+  if (qLen === 0) return 0;
 
-  if (q.length === 0) return { match: true, score: 0 };
+  if (qLen === 1) {
+    const ti = t.indexOf(q);
+    if (ti === -1) return -1;
+    let score = 1;
+    if (ti === 0 || t.charCodeAt(ti - 1) === 95 || t.charCodeAt(ti - 1) === 45) score += 5;
+    score += Math.max(0, 50 - t.length);
+    if (ti === 0) score += 20;
+    return score;
+  }
 
   let qi = 0;
   let score = 0;
   let lastMatchIdx = -1;
+  const tLen = t.length;
 
-  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
-    if (t[ti] === q[qi]) {
-      // Bonus for consecutive matches
+  for (let ti = 0; ti < tLen && qi < qLen; ti++) {
+    if (t.charCodeAt(ti) === q.charCodeAt(qi)) {
       if (lastMatchIdx === ti - 1) score += 10;
-      // Bonus for word boundary matches
-      if (ti === 0 || t[ti - 1] === "_" || t[ti - 1] === "-") score += 5;
+      if (ti === 0 || t.charCodeAt(ti - 1) === 95 || t.charCodeAt(ti - 1) === 45) score += 5;
       score += 1;
       lastMatchIdx = ti;
       qi++;
     }
   }
 
-  if (qi === q.length) {
-    // Bonus for shorter targets (more precise match)
-    score += Math.max(0, 50 - t.length);
-    // Bonus for exact prefix match
+  if (qi === qLen) {
+    score += Math.max(0, 50 - tLen);
     if (t.startsWith(q)) score += 20;
-    return { match: true, score };
+    return score;
   }
 
-  return { match: false, score: 0 };
+  return -1;
+}
+
+function scoreGlyphNames(allGlyphs: readonly Glyph[], q: string): Glyph[] {
+  const matched: Glyph[] = [];
+  const scores: number[] = [];
+  for (let i = 0; i < allGlyphs.length; i++) {
+    const glyph = allGlyphs[i];
+    const score = fuzzyScorePrepared(q, glyphNameKey(glyph));
+    if (score >= 0) {
+      matched.push(glyph);
+      scores.push(score);
+    }
+  }
+  const order = new Array<number>(matched.length);
+  for (let i = 0; i < matched.length; i++) order[i] = i;
+  order.sort((a, b) => scores[b] - scores[a]);
+  const ranked = new Array<Glyph>(matched.length);
+  for (let i = 0; i < order.length; i++) ranked[i] = matched[order[i]];
+  return ranked;
+}
+
+// Simple fuzzy match - checks if all query chars appear in order
+export function fuzzyMatch(query: string, target: string): FuzzyMatchResult {
+  const score = fuzzyScorePrepared(query.toLowerCase(), target.toLowerCase());
+  if (score < 0) return { match: false, score: 0 };
+  return { match: true, score };
 }
 
 export function filterGlyphs(allGlyphs: readonly Glyph[], query: string): Glyph[] {
@@ -217,12 +268,13 @@ export function filterGlyphs(allGlyphs: readonly Glyph[], query: string): Glyph[
   // Explicit u+<hex> search: strictly hex codepoint matches (exact > prefix > substring).
   const explicitHex = q.match(EXPLICIT_HEX_QUERY_RE);
   if (explicitHex) {
-    const searchCode = explicitHex[1].toLowerCase();
+    const searchCode = explicitHex[1];
     const exact: Glyph[] = [];
     const prefix: Glyph[] = [];
     const substr: Glyph[] = [];
-    for (const g of allGlyphs) {
-      const code = g.code.toLowerCase();
+    for (let i = 0; i < allGlyphs.length; i++) {
+      const g = allGlyphs[i];
+      const code = g.codeLower ?? glyphCodeKey(g);
       if (code === searchCode) exact.push(g);
       else if (code.startsWith(searchCode)) prefix.push(g);
       else if (code.includes(searchCode)) substr.push(g);
@@ -246,8 +298,9 @@ export function filterGlyphs(allGlyphs: readonly Glyph[], query: string): Glyph[
     const hexSubstr: Glyph[] = [];
     const hasDigit = /[0-9]/.test(q);
 
-    for (const g of allGlyphs) {
-      const code = g.code.toLowerCase();
+    for (let i = 0; i < allGlyphs.length; i++) {
+      const g = allGlyphs[i];
+      const code = glyphCodeKey(g);
       if (code === q) add(g);
       else if (code.startsWith(q)) hexPrefix.push(g);
       else if (code.includes(q)) hexSubstr.push(g);
@@ -257,11 +310,7 @@ export function filterGlyphs(allGlyphs: readonly Glyph[], query: string): Glyph[
       for (const g of hexPrefix) add(g);
     }
 
-    const nameScored = allGlyphs
-      .map((g) => ({ glyph: g, ...fuzzyMatch(q, g.name) }))
-      .filter((r) => r.match)
-      .sort((a, b) => b.score - a.score);
-    for (const r of nameScored) add(r.glyph);
+    for (const glyph of scoreGlyphNames(allGlyphs, q)) add(glyph);
 
     if (!hasDigit) {
       for (const g of hexPrefix) add(g);
@@ -271,11 +320,7 @@ export function filterGlyphs(allGlyphs: readonly Glyph[], query: string): Glyph[
     return results;
   }
 
-  return allGlyphs
-    .map((g) => ({ glyph: g, ...fuzzyMatch(q, g.name) }))
-    .filter((r) => r.match)
-    .sort((a, b) => b.score - a.score)
-    .map((r) => r.glyph);
+  return scoreGlyphNames(allGlyphs, q);
 }
 
 export function wantsQuit(input: string): boolean {

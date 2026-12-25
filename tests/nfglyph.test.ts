@@ -88,6 +88,7 @@ describe("nfglyph core logic", () => {
     expect(scattered.match).toBe(true);
     expect(exactPrefix.score).toBeGreaterThan(scattered.score);
     expect(fuzzyMatch("zzz", "fa-face")).toEqual({ match: false, score: 0 });
+    expect(fuzzyMatch("FA", "fa-face")).toEqual(fuzzyMatch("fa", "fa-face"));
   });
 
   test("filterGlyphs implements 4-tier hex + fuzzy name ranking", () => {
