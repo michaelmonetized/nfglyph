@@ -1,5 +1,13 @@
-import { readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 
 export const VERSION = "0.1.1";
 export const MAX_DATA_BYTES = 25 * 1024 * 1024;
@@ -8,16 +16,24 @@ const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
 const HEX_CODE_RE = /^[0-9a-fA-F]{1,6}$/;
 const EXPLICIT_HEX_QUERY_RE = /^u\+([0-9a-f]+)$/i;
 const BARE_HEX_QUERY_RE = /^[0-9a-f]+$/i;
+const GLYPH_CACHE = Symbol("nfglyph.lowerCache");
+
+interface GlyphLowerCache {
+  nameSrc: string;
+  nameLower: string;
+  codeSrc: string;
+  codeLower: string;
+}
+
+interface CachedGlyph extends Glyph {
+  [GLYPH_CACHE]?: GlyphLowerCache;
+}
 
 export interface Glyph {
   name: string;
   char: string;
   code: string;
   cp: number;
-  /** Lowercased name for search; shares `name` when already lowercase. */
-  nameLower?: string;
-  /** Lowercased hex code for search; shares `code` when already lowercase. */
-  codeLower?: string;
 }
 
 function lowerKey(value: string): string {
@@ -25,14 +41,48 @@ function lowerKey(value: string): string {
   return lower === value ? value : lower;
 }
 
+function attachLowerCache(glyph: CachedGlyph): GlyphLowerCache {
+  const cache: GlyphLowerCache = {
+    nameSrc: glyph.name,
+    nameLower: lowerKey(glyph.name),
+    codeSrc: glyph.code,
+    codeLower: lowerKey(glyph.code),
+  };
+  if (Object.isExtensible(glyph)) {
+    Object.defineProperty(glyph, GLYPH_CACHE, {
+      value: cache,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return cache;
+}
+
 function glyphNameKey(glyph: Glyph): string {
-  const cached = glyph.nameLower;
-  return cached !== undefined ? cached : lowerKey(glyph.name);
+  const cached = (glyph as CachedGlyph)[GLYPH_CACHE];
+  if (cached !== undefined && cached.nameSrc === glyph.name) {
+    return cached.nameLower;
+  }
+  const lower = lowerKey(glyph.name);
+  if (cached !== undefined) {
+    cached.nameSrc = glyph.name;
+    cached.nameLower = lower;
+  }
+  return lower;
 }
 
 function glyphCodeKey(glyph: Glyph): string {
-  const cached = glyph.codeLower;
-  return cached !== undefined ? cached : lowerKey(glyph.code);
+  const cached = (glyph as CachedGlyph)[GLYPH_CACHE];
+  if (cached !== undefined && cached.codeSrc === glyph.code) {
+    return cached.codeLower;
+  }
+  const lower = lowerKey(glyph.code);
+  if (cached !== undefined) {
+    cached.codeSrc = glyph.code;
+    cached.codeLower = lower;
+  }
+  return lower;
 }
 
 export interface FuzzyMatchResult {
@@ -98,8 +148,21 @@ export function resolveDataPath(argv1: string, envDataPath?: string): string {
     }
     const trimmed = envDataPath.trim();
     if (trimmed.length > 0) {
+      let lst;
       try {
-        return realpathSync(trimmed);
+        lst = lstatSync(trimmed);
+      } catch {
+        throw new Error(`Glyph data not found at NFGLYPH_DATA=${trimmed}`);
+      }
+      if (lst.isSymbolicLink()) {
+        throw new Error(`Refusing symlinked glyph data file at NFGLYPH_DATA=${trimmed}`);
+      }
+      if (lst.isDirectory()) {
+        throw new Error(`Glyph data path is not a regular file: ${trimmed}`);
+      }
+      const abs = resolve(trimmed);
+      try {
+        return join(realpathSync(dirname(abs)), basename(abs));
       } catch {
         throw new Error(`Glyph data not found at NFGLYPH_DATA=${trimmed}`);
       }
@@ -117,7 +180,18 @@ export function resolveDataPath(argv1: string, envDataPath?: string): string {
     realEntry = resolve(argv1);
   }
 
-  return join(dirname(realEntry), ".nfglyph-data", "glyphs.json");
+  const dataDir = join(dirname(realEntry), ".nfglyph-data");
+  try {
+    if (lstatSync(dataDir).isSymbolicLink()) {
+      throw new Error(`Refusing symlinked glyph data directory: ${dataDir}`);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("Refusing symlinked")) {
+      throw err;
+    }
+  }
+
+  return join(dataDir, "glyphs.json");
 }
 
 export function readValidatedDataFile(
@@ -127,31 +201,79 @@ export function readValidatedDataFile(
   if (dataPath.includes("\0")) {
     throw new Error("Glyph data path contains a NUL byte");
   }
+  if (!Number.isFinite(maxBytes) || maxBytes < 0) {
+    throw new Error(`Invalid maxBytes limit: ${maxBytes}`);
+  }
 
-  let resolved: string;
+  let lst;
   try {
-    resolved = realpathSync(dataPath);
+    lst = lstatSync(dataPath);
   } catch {
     throw new Error(
       `Glyph data not found at ${dataPath} (set NFGLYPH_DATA or keep .nfglyph-data/glyphs.json beside nfglyph)`,
     );
   }
-
-  const st = statSync(resolved);
-  if (!st.isFile()) {
-    throw new Error(`Glyph data path is not a regular file: ${resolved}`);
+  if (lst.isSymbolicLink()) {
+    throw new Error(`Refusing symlinked glyph data file: ${dataPath}`);
   }
-  if (st.size > maxBytes) {
-    throw new Error(
-      `Glyph data file exceeds ${maxBytes} byte limit (${st.size} bytes): ${resolved}`,
-    );
+
+  const flags =
+    constants.O_RDONLY |
+    (constants.O_NOFOLLOW ?? 0) |
+    (constants.O_NONBLOCK ?? 0) |
+    (constants.O_CLOEXEC ?? 0);
+
+  let fd: number;
+  try {
+    fd = openSync(dataPath, flags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP") {
+      throw new Error(`Refusing symlinked glyph data file: ${dataPath}`);
+    }
+    if (code === "EISDIR") {
+      throw new Error(`Glyph data path is not a regular file: ${dataPath}`);
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Unable to open glyph data file at ${dataPath}: ${detail}`);
+  }
+
+  let rawBytes: Buffer;
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Glyph data path is not a regular file: ${dataPath}`);
+    }
+    if (st.size > maxBytes) {
+      throw new Error(
+        `Glyph data file exceeds ${maxBytes} byte limit (${st.size} bytes): ${dataPath}`,
+      );
+    }
+
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkBuf = Buffer.allocUnsafe(65536);
+    while (true) {
+      const n = readSync(fd, chunkBuf, 0, chunkBuf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) {
+        throw new Error(
+          `Glyph data file exceeds ${maxBytes} byte limit (${total} bytes): ${dataPath}`,
+        );
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, n)));
+    }
+    rawBytes = Buffer.concat(chunks, total);
+  } finally {
+    closeSync(fd);
   }
 
   try {
-    return JSON.parse(readFileSync(resolved, "utf-8"));
+    return JSON.parse(rawBytes.toString("utf-8"));
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    throw new Error(`Failed to parse glyph data JSON at ${resolved}: ${detail}`);
+    throw new Error(`Failed to parse glyph data JSON at ${dataPath}: ${detail}`);
   }
 }
 
@@ -159,25 +281,30 @@ export function parseGlyphData(raw: unknown): Glyph[] {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new Error("Glyph data JSON root must be a plain object");
   }
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new Error("Glyph data JSON root must be a plain object");
+  }
 
   const glyphs: Glyph[] = [];
   for (const [name, info] of Object.entries(raw as Record<string, unknown>)) {
-    if (name === "METADATA") continue;
+    if (name === "METADATA" || name === "__proto__") continue;
     if (!name || CONTROL_CHAR_RE.test(name)) continue;
     if (typeof info !== "object" || info === null || Array.isArray(info)) continue;
+    if (!Object.hasOwn(info, "char") || !Object.hasOwn(info, "code")) continue;
 
     const { char, code } = info as { char?: unknown; code?: unknown };
     if (typeof char !== "string" || char.length === 0 || CONTROL_CHAR_RE.test(char)) continue;
     if (typeof code !== "string" || !HEX_CODE_RE.test(code)) continue;
 
-    glyphs.push({
-      name,
-      char,
-      code,
-      cp: parseInt(code, 16),
-      nameLower: lowerKey(name),
-      codeLower: lowerKey(code),
-    });
+    const cp = parseInt(code, 16);
+    if (!Number.isInteger(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      continue;
+    }
+
+    const glyph: CachedGlyph = { name, char, code, cp };
+    attachLowerCache(glyph);
+    glyphs.push(glyph);
   }
 
   glyphs.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -274,7 +401,7 @@ export function filterGlyphs(allGlyphs: readonly Glyph[], query: string): Glyph[
     const substr: Glyph[] = [];
     for (let i = 0; i < allGlyphs.length; i++) {
       const g = allGlyphs[i];
-      const code = g.codeLower ?? glyphCodeKey(g);
+      const code = glyphCodeKey(g);
       if (code === searchCode) exact.push(g);
       else if (code.startsWith(searchCode)) prefix.push(g);
       else if (code.includes(searchCode)) substr.push(g);

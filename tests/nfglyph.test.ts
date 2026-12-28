@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -205,10 +206,119 @@ describe("nfglyph core logic", () => {
 
   test("real bundled .nfglyph-data/glyphs.json loads cleanly with expected glyphs", () => {
     const glyphs = loadGlyphs(BIN_PATH);
-    expect(glyphs.length).toBeGreaterThan(15000);
+    expect(glyphs.length).toBe(50174);
     expect(filterGlyphs(glyphs, "e0b0")[0]?.name).toBe("pl-left_hard_divider");
     expect(filterGlyphs(glyphs, "fa")[0]?.name.startsWith("fa-")).toBe(true);
     expect(resolveDataPath(BIN_PATH)).toBe(REAL_DATA_PATH);
+    // Compacted catalog preserves clean enumerable shape and valid scalar codepoints.
+    expect(Object.keys(glyphs[0]).sort()).toEqual(["char", "code", "cp", "name"]);
+    for (const g of glyphs) {
+      expect(g.cp).toBeGreaterThan(0);
+      expect(g.cp).toBeLessThanOrEqual(0x10ffff);
+      expect(g.cp < 0xd800 || g.cp > 0xdfff).toBe(true);
+    }
+  });
+
+  test("lowercase cache invalidates on glyph mutation and ignores untrusted fields", () => {
+    const parsed = parseGlyphData({
+      "Alpha-Icon": { char: "A", code: "0041" },
+      "Beta-Icon": { char: "B", code: "0042" },
+    });
+    expect(filterGlyphs(parsed, "alpha").map((g) => g.name)).toEqual(["Alpha-Icon"]);
+    expect(filterGlyphs(parsed, "u+0041").map((g) => g.name)).toEqual(["Alpha-Icon"]);
+
+    // Mutate name & code in place — cache must refresh instead of returning stale hits.
+    parsed[0].name = "Gamma-Icon";
+    parsed[0].code = "00FF";
+    expect(filterGlyphs(parsed, "alpha")).toEqual([]);
+    expect(filterGlyphs(parsed, "gamma").map((g) => g.name)).toEqual(["Gamma-Icon"]);
+    expect(filterGlyphs(parsed, "u+0041")).toEqual([]);
+    expect(filterGlyphs(parsed, "u+00ff").map((g) => g.name)).toEqual(["Gamma-Icon"]);
+
+    // Hand-crafted Glyph objects without internal cache still search case-insensitively.
+    const manual: Glyph[] = [
+      { name: "UPPER-Case", char: "U", code: "E0B0", cp: 0xe0b0 },
+    ];
+    expect(filterGlyphs(manual, "upper").map((g) => g.name)).toEqual(["UPPER-Case"]);
+    expect(filterGlyphs(manual, "u+e0b0").map((g) => g.name)).toEqual(["UPPER-Case"]);
+    expect(filterGlyphs(manual, "e0b0").map((g) => g.name)).toEqual(["UPPER-Case"]);
+  });
+
+  test("handles prototype keys, invalid codepoints, non-plain roots, Unicode case-folding, and special-char queries", () => {
+    // Prototype-key JSON parsing: __proto__ ignored, constructor/toString handled safely.
+    const rawWithProto = JSON.parse(
+      '{"__proto__":{"char":"P","code":"0050"},"constructor":{"char":"C","code":"0043"},"toString":{"char":"T","code":"0054"},"bad-zero":{"char":"Z","code":"0000"},"bad-surr":{"char":"S","code":"d800"},"bad-high":{"char":"H","code":"110000"}}',
+    );
+    const parsed = parseGlyphData(rawWithProto);
+    expect(parsed.map((g) => g.name)).toEqual(["constructor", "toString"]);
+    expect(filterGlyphs(parsed, "__proto__")).toEqual([]);
+    expect(filterGlyphs(parsed, "constructor").map((g) => g.name)).toEqual(["constructor"]);
+    expect(filterGlyphs(parsed, "tostring").map((g) => g.name)).toEqual(["toString"]);
+    expect(filterGlyphs(parsed, "hasOwnProperty")).toEqual([]);
+
+    // Inherited properties on entry objects must not spoof own char/code.
+    const inheritedEntry = Object.create({ char: "X", code: "0058" });
+    expect(parseGlyphData({ "spoofed-entry": inheritedEntry })).toEqual([]);
+    expect(() => parseGlyphData(new Date())).toThrow("plain object");
+    expect(() => parseGlyphData(new Map())).toThrow("plain object");
+
+    // Empty, whitespace, regex-metacharacter, partial hex, and Unicode queries.
+    expect(filterGlyphs(SAMPLE_GLYPHS, "")).toEqual(SAMPLE_GLYPHS);
+    expect(filterGlyphs(SAMPLE_GLYPHS, "   ")).toEqual([]);
+    expect(filterGlyphs(SAMPLE_GLYPHS, ".*+?^${}()|[]\\")).toEqual([]);
+    expect(filterGlyphs(SAMPLE_GLYPHS, "u+")).toEqual([]);
+    expect(filterGlyphs(SAMPLE_GLYPHS, "u+zzzz")).toEqual([]);
+    const unicodeGlyphs = parseGlyphData({
+      "uni-café": { char: "\u00e9", code: "00e9" },
+      "uni-Σigma": { char: "\u03a3", code: "03a3" },
+    });
+    expect(filterGlyphs(unicodeGlyphs, "CAFÉ").map((g) => g.name)).toEqual(["uni-café"]);
+    expect(filterGlyphs(unicodeGlyphs, "σigma").map((g) => g.name)).toEqual(["uni-Σigma"]);
+  });
+
+  test("rejects corrupted/truncated JSON, symlinked data files, and FIFOs without hanging", () => {
+    const dir = makeTempDir("nfglyph-bad-data-");
+    const fakeEntry = join(dir, "nfglyph");
+    writeFileSync(fakeEntry, "#!/usr/bin/env bun\n");
+    mkdirSync(join(dir, ".nfglyph-data"), { recursive: true });
+
+    // Corrupted / truncated JSON
+    const truncPath = join(dir, "truncated.json");
+    writeFileSync(truncPath, '{"fa-face":{"char":"a","code":"0061"');
+    expect(() => loadGlyphs(fakeEntry, truncPath)).toThrow("Failed to parse glyph data JSON");
+
+    // Symlinked NFGLYPH_DATA rejected
+    const realJson = join(dir, "real.json");
+    writeFileSync(realJson, '{"a":{"char":"a","code":"0061"}}');
+    const symEnvData = join(dir, "link.json");
+    symlinkSync(realJson, symEnvData);
+    expect(() => loadGlyphs(fakeEntry, symEnvData)).toThrow("Refusing symlinked glyph data file");
+
+    // Symlinked bundled .nfglyph-data/glyphs.json rejected
+    const bundledSym = join(dir, ".nfglyph-data", "glyphs.json");
+    symlinkSync(realJson, bundledSym);
+    expect(() => loadGlyphs(fakeEntry)).toThrow("Refusing symlinked glyph data file");
+
+    // Symlinked .nfglyph-data directory rejected
+    const symDirCase = makeTempDir("nfglyph-symdir-");
+    const symDirEntry = join(symDirCase, "nfglyph");
+    writeFileSync(symDirEntry, "#!/usr/bin/env bun\n");
+    const outsideDataDir = makeTempDir("nfglyph-outside-");
+    writeFileSync(join(outsideDataDir, "glyphs.json"), '{"a":{"char":"a","code":"0061"}}');
+    symlinkSync(outsideDataDir, join(symDirCase, ".nfglyph-data"));
+    expect(() => loadGlyphs(symDirEntry)).toThrow("Refusing symlinked glyph data directory");
+
+    // Invalid maxBytes bounds rejected
+    expect(() => loadGlyphs(fakeEntry, realJson, -1)).toThrow("Invalid maxBytes limit");
+    expect(() => loadGlyphs(fakeEntry, realJson, Number.NaN)).toThrow("Invalid maxBytes limit");
+    expect(() => loadGlyphs(fakeEntry, realJson, Number.POSITIVE_INFINITY)).toThrow(
+      "Invalid maxBytes limit",
+    );
+
+    // FIFO rejected immediately without blocking
+    const fifoPath = join(dir, "pipe.json");
+    expect(spawnSync("mkfifo", [fifoPath]).status).toBe(0);
+    expect(() => loadGlyphs(fakeEntry, fifoPath)).toThrow("not a regular file");
   });
 });
 
@@ -350,5 +460,87 @@ describe("nfglyph CLI subprocess behavior", () => {
     expect(symInteractive.code).toBe(0);
     expect(symInteractive.out).toContain("50174 glyphs - press / to search");
     expect(symInteractive.out).toContain("\x1b[?25h\x1b[?1049l");
+
+    // 4. SIGHUP triggers clean terminal restoration and exit 0
+    const sighupExit = await new Promise<{ code: number | null; out: string }>(
+      (resolvePromise, rejectPromise) => {
+        const child = spawn(BIN_PATH, [], {
+          cwd: fixtureDir,
+          env: { ...process.env, NFGLYPH_DATA: fixtureData, TERM: "xterm-256color" },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let out = "";
+        let signaled = false;
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          rejectPromise(new Error("nfglyph timed out waiting for SIGHUP exit"));
+        }, 5000);
+        child.stdout.on("data", (chunk: Buffer) => {
+          out += chunk.toString("utf8");
+          if (!signaled && out.includes("glyphs - press / to search")) {
+            signaled = true;
+            child.kill("SIGHUP");
+          }
+        });
+        child.on("error", (err) => {
+          clearTimeout(timer);
+          rejectPromise(err);
+        });
+        child.on("exit", (code) => {
+          clearTimeout(timer);
+          resolvePromise({ code, out });
+        });
+      },
+    );
+    expect(sighupExit.code).toBe(0);
+    expect(sighupExit.out).toContain("\x1b[?25h\x1b[?1049l");
+
+    // 5. Tiny terminal via stub tput (cols=3, lines=2) clamps safely and truncates footer without negative slice
+    const tinyBin = makeTempDir("nfglyph-tput-");
+    const stubTput = join(tinyBin, "tput");
+    writeFileSync(
+      stubTput,
+      '#!/usr/bin/env bash\nif [[ "$1" == "cols" ]]; then echo 3; else echo 2; fi\n',
+    );
+    chmodSync(stubTput, 0o755);
+    const tinyExit = await new Promise<{ code: number | null; out: string }>(
+      (resolvePromise, rejectPromise) => {
+        const child = spawn(BIN_PATH, [], {
+          cwd: fixtureDir,
+          env: {
+            ...process.env,
+            PATH: `${tinyBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+            NFGLYPH_DATA: fixtureData,
+            TERM: "xterm-256color",
+          },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let out = "";
+        let sent = false;
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          rejectPromise(new Error("tiny-terminal nfglyph timed out"));
+        }, 5000);
+        child.stdout.on("data", (chunk: Buffer) => {
+          out += chunk.toString("utf8");
+          if (!sent && out.includes("glyphs - press / to search")) {
+            sent = true;
+            child.stdin.write("q");
+          }
+        });
+        child.on("error", (err) => {
+          clearTimeout(timer);
+          rejectPromise(err);
+        });
+        child.on("exit", (code) => {
+          clearTimeout(timer);
+          resolvePromise({ code, out });
+        });
+      },
+    );
+    expect(tinyExit.code).toBe(0);
+    expect(tinyExit.out).toContain("...");
+    expect(tinyExit.out).not.toContain("pl-left_hard_divider");
+    expect(tinyExit.out).toContain("\x1b[?25h\x1b[?1049l");
   });
 });

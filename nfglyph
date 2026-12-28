@@ -80,12 +80,27 @@ function write(s: string) {
 
 function getTermSize(): { cols: number; rows: number } {
   if (process.stdout.columns && process.stdout.rows) {
-    return { cols: process.stdout.columns, rows: process.stdout.rows };
+    return {
+      cols: Math.max(10, process.stdout.columns),
+      rows: Math.max(5, process.stdout.rows),
+    };
   }
   try {
-    const cols = parseInt(Bun.spawnSync(["tput", "cols"]).stdout.toString().trim(), 10) || 80;
-    const rows = parseInt(Bun.spawnSync(["tput", "lines"]).stdout.toString().trim(), 10) || 24;
-    return { cols, rows };
+    const cols =
+      parseInt(
+        Bun.spawnSync(["tput", "cols"], { stdin: "ignore", stderr: "ignore" })
+          .stdout.toString()
+          .trim(),
+        10,
+      ) || 80;
+    const rows =
+      parseInt(
+        Bun.spawnSync(["tput", "lines"], { stdin: "ignore", stderr: "ignore" })
+          .stdout.toString()
+          .trim(),
+        10,
+      ) || 24;
+    return { cols: Math.max(10, cols), rows: Math.max(5, rows) };
   } catch {
     return { cols: 80, rows: 24 };
   }
@@ -150,6 +165,7 @@ async function main() {
 
   process.on("SIGINT", cleanup);
   process.on("SIGTERM", cleanup);
+  process.on("SIGHUP", cleanup);
   process.on("SIGWINCH", handleResize);
 
   const applyFilter = () => {
@@ -228,7 +244,13 @@ async function main() {
       const { char, name, code } = filteredGlyphs[selected];
       const hex = code.toUpperCase().padStart(4, "0");
       const info = ` ${char}  ${name}  U+${hex}  [${selected + 1}/${filteredGlyphs.length}]`;
-      const truncInfo = info.length > cols - 2 ? info.slice(0, cols - 5) + "..." : info;
+      const maxInfo = Math.max(0, cols - 2);
+      const truncInfo =
+        info.length > maxInfo
+          ? maxInfo > 3
+            ? info.slice(0, maxInfo - 3) + "..."
+            : info.slice(0, maxInfo)
+          : info;
       buf += ansi.moveTo(1, footerY) + ansi.bold + truncInfo + ansi.reset;
     }
 

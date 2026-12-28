@@ -5,7 +5,16 @@
 #
 # Recommended invocation:
 #   FLEET_CI_STRICT=1 ~/Projects/fleet-ci/run-ci.sh --no-pull ~/Projects/nfglyph
-set -euo pipefail
+# Scrub any inherited exported shell functions (BASH_FUNC_*) BEFORE enabling
+# shell options or invoking builtins/binaries so callers cannot shadow set,
+# read, builtin, env, find, bash, git, python3, or gitleaks.
+command unset -f builtin 2>/dev/null || true
+builtin unset -f command unset compgen read set 2>/dev/null || true
+while IFS= builtin read -r _fn; do
+  [[ -n "$_fn" ]] && builtin unset -f -- "$_fn"
+done < <(builtin compgen -A function || true)
+builtin unset -v _fn
+builtin set -euo pipefail
 
 unset CDPATH BASH_ENV ENV \
   DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS \
@@ -71,20 +80,34 @@ parse_bool_env() {
 }
 
 bootstrap_path() {
-  local new_path="" entry home_clean="${HOME:-}"
+  local new_path="" entry entry_norm home_clean="${HOME:-}"
   while [[ "$home_clean" != "/" && "$home_clean" == */ ]]; do
     home_clean="${home_clean%/}"
   done
   local -a preferred=()
-  if [[ -n "$home_clean" && "$home_clean" == /* && "$home_clean" != "/" && ! -L "$home_clean" && -d "$home_clean" ]]; then
+  local -a deferred_shims=()
+  if [[ -n "$home_clean" \
+    && "$home_clean" == /* \
+    && "$home_clean" != "/" \
+    && "$home_clean" != *$'\n'* \
+    && "$home_clean" != *$'\r'* \
+    && "$home_clean" != *:* \
+    && "/$home_clean/" != *"/../"* \
+    && ! -L "$home_clean" \
+    && -d "$home_clean" ]]; then
     preferred=(
       "$home_clean/.local/bin"
-      "$home_clean/.vite-plus/bin"
       "$home_clean/.bun/bin"
       "$home_clean/.cargo/bin"
       "$home_clean/.local/share/pnpm"
-      "$home_clean/.local/share/mise/shims"
     )
+    for entry in \
+      "$home_clean/.vite-plus/bin" \
+      "$home_clean/.local/share/mise/shims"; do
+      if [[ -d "$entry" ]]; then
+        deferred_shims+=("$entry")
+      fi
+    done
   fi
   if (( ${#preferred[@]} > 0 )); then
     for entry in "${preferred[@]}"; do
@@ -98,8 +121,26 @@ bootstrap_path() {
   fi
   local -a old_entries=()
   IFS=':' read -r -a old_entries <<< "${PATH:-}"
-  for entry in "${old_entries[@]}"; do
+  for entry in "${old_entries[@]+"${old_entries[@]}"}"; do
     [[ -n "$entry" ]] || continue
+    entry_norm="$entry"
+    while [[ "$entry_norm" != "/" && "$entry_norm" == */ ]]; do
+      entry_norm="${entry_norm%/}"
+    done
+    # Drop relative / CWD entries so tools can never resolve from the repo root.
+    [[ "$entry_norm" == /* ]] || continue
+    case "$entry_norm" in
+      */mise/shims|*/.asdf/shims|*/.vite-plus/bin)
+        deferred_shims+=("$entry_norm")
+        continue
+        ;;
+    esac
+    case ":${new_path}:" in
+      *":$entry_norm:"*) ;;
+      *) new_path="${new_path:+$new_path:}$entry_norm" ;;
+    esac
+  done
+  for entry in "${deferred_shims[@]+"${deferred_shims[@]}"}"; do
     case ":${new_path}:" in
       *":$entry:"*) ;;
       *) new_path="${new_path:+$new_path:}$entry" ;;
@@ -155,6 +196,7 @@ cleanup() {
     return "$rc"
   fi
   CLEANUP_DONE=1
+  trap '' INT TERM HUP
   set +e
   safe_rm_dir "${CI_WORK:-}"
   safe_rm_dir "${CI_TMPDIR:-}"
@@ -162,7 +204,8 @@ cleanup() {
 }
 on_signal() {
   local sig_rc="$1"
-  trap - INT TERM HUP
+  trap '' INT TERM HUP
+  set +e
   cleanup
   exit "$sig_rc"
 }
@@ -173,12 +216,62 @@ trap 'on_signal 129' HUP
 
 bootstrap_path
 
-command -v python3 >/dev/null 2>&1 || die "Required tool not found on PATH: python3"
+# Resolve an executable regular file (or symlink to one) on PATH.
+# Pairing `type -P` with `-f && -x` rejects non-executable files, directories, and FIFOs.
+resolve_exec() {
+  local name="$1" p
+  p="$(type -P -- "$name" 2>/dev/null || true)"
+  if [[ -n "$p" && -f "$p" && -x "$p" ]]; then
+    printf '%s' "$p"
+    return 0
+  fi
+  return 1
+}
+
+resolve_python3() {
+  local -a dirs=()
+  local d d_norm cand resolved has_readlink=0
+  if resolve_exec readlink >/dev/null; then
+    has_readlink=1
+  fi
+  IFS=':' read -r -a dirs <<< "${PATH:-}"
+  for d in "${dirs[@]+"${dirs[@]}"}"; do
+    [[ -n "$d" && "$d" == /* ]] || continue
+    d_norm="$d"
+    while [[ "$d_norm" != "/" && "$d_norm" == */ ]]; do
+      d_norm="${d_norm%/}"
+    done
+    [[ "$d_norm" != "/" ]] || continue
+    case "$d_norm" in
+      */mise/shims|*/.asdf/shims|*/.vite-plus/bin) continue ;;
+    esac
+    cand="$d_norm/python3"
+    [[ -f "$cand" && -x "$cand" ]] || continue
+    if (( has_readlink == 1 )); then
+      resolved="$(readlink -f -- "$cand" 2>/dev/null || true)"
+      [[ -n "$resolved" && -f "$resolved" && -x "$resolved" ]] || continue
+      case "$resolved" in
+        */mise/shims/*|*/.asdf/shims/*|*/.vite-plus/bin/*) continue ;;
+      esac
+      case "$(basename -- "$resolved")" in
+        mise|asdf|vp) continue ;;
+      esac
+    else
+      [[ ! -L "$cand" ]] || continue
+    fi
+    PYTHON3_BIN="$cand"
+    return 0
+  done
+  die "Required non-shim tool not found on PATH: python3"
+}
+
+PYTHON3_BIN=""
+resolve_python3
 
 # Validate directory paths via Python (trailing-slash, newline, writability, and ancestor-symlink safe).
 validate_dir_py() {
   local mode="$1" raw="$2" label="$3"
-  python3 -I -B - "$mode" "$raw" "$label" <<'PY'
+  "$PYTHON3_BIN" -I -B - "$mode" "$raw" "$label" <<'PY'
 import os
 import stat
 import sys
@@ -369,10 +462,14 @@ detect_git_repo() {
   if [[ -e "$REPO_DIR/.git" || -L "$REPO_DIR/.git" ]]; then
     [[ ! -L "$REPO_DIR/.git" ]] || die "Refusing symlinked .git in repository root: $REPO_DIR/.git"
     [[ -d "$REPO_DIR/.git" || -f "$REPO_DIR/.git" ]] || die "Refusing non-regular/non-directory .git in repository root: $REPO_DIR/.git"
-    command -v git >/dev/null 2>&1 || die "Repository contains .git but git is not found on PATH"
+    resolve_exec git >/dev/null || die "Repository contains .git but git is not found on PATH"
     local git_top canon_top
     git_top="$(git rev-parse --show-toplevel)" || die "Failed to inspect git repository at $REPO_DIR"
-    canon_top="$(validate_dir_py dir "$git_top" "git toplevel")"
+    if [[ "$git_top" == "$REPO_DIR" ]]; then
+      canon_top="$REPO_DIR"
+    else
+      canon_top="$(validate_dir_py dir "$git_top" "git toplevel")"
+    fi
     [[ "$canon_top" == "$REPO_DIR" ]] || die "git toplevel ($canon_top) does not match repository root ($REPO_DIR)"
     IN_GIT_REPO=1
   fi
@@ -398,24 +495,25 @@ check_no_gitleaks_overrides() {
 
   detect_git_repo
   if (( IN_GIT_REPO == 1 )); then
-    python3 -I -B - <<'PY'
-import subprocess
-import sys
-
-proc = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True)
-bad = []
-for raw in proc.stdout.split(b"\0"):
-    if not raw:
-        continue
-    rel = raw.decode("utf-8", errors="replace")
-    if any(p in (".gitleaks.toml", ".gitleaksignore") for p in rel.split("/")):
-        bad.append(rel)
-if bad:
-    sys.stderr.write("ERROR [ci-local]: Unexpected tracked gitleaks override file in git index:\n")
-    for item in bad:
-        sys.stderr.write(f"  {item}\n")
-    sys.exit(1)
-PY
+    local tracked_list="$CI_WORK/tracked-files.nul"
+    git ls-files -z > "$tracked_list"
+    local -a bad_tracked=()
+    local rel=""
+    while IFS= read -r -d '' rel; do
+      case "/$rel/" in
+        */.gitleaks.toml/*|*/.gitleaksignore/*)
+          bad_tracked+=("$rel")
+          ;;
+      esac
+    done < "$tracked_list"
+    if (( ${#bad_tracked[@]} > 0 )); then
+      printf 'ERROR [ci-local]: Unexpected tracked gitleaks override file in git index:\n' >&2
+      local item
+      for item in "${bad_tracked[@]}"; do
+        printf '  %s\n' "$item" >&2
+      done
+      return 1
+    fi
   fi
 
   printf 'No gitleaks override files found.\n'
@@ -428,7 +526,7 @@ copy_for_scan_batch() {
   local mode="$1"
   local tracked_list="$2"
   local untracked_list="$3"
-  python3 -I -B - "$mode" "$REPO_DIR" "$CI_WORK/wt-scan" "$tracked_list" "$untracked_list" <<'PY'
+  "$PYTHON3_BIN" -I -B - "$mode" "$REPO_DIR" "$CI_WORK/wt-scan" "$tracked_list" "$untracked_list" <<'PY'
 import os
 import shutil
 import stat
@@ -642,7 +740,11 @@ run_gitleaks_scan() {
       \( -type d \( -name '.git' -o -name 'node_modules' \) -prune \) \
       -o \( ! -type d ! -type f ! -type l \) -print0 >> "$wt_untracked"
 
-    copied="$(copy_for_scan_batch git "$wt_tracked" "$wt_untracked")"
+    if [[ -s "$wt_tracked" || -s "$wt_untracked" ]]; then
+      copied="$(copy_for_scan_batch git "$wt_tracked" "$wt_untracked")"
+    else
+      copied=0
+    fi
     if (( copied > 0 )); then
       printf 'Scanning %d unstaged/untracked working-tree file(s) with gitleaks dir...\n' "$copied"
       run_gitleaks_dir -- "$CI_WORK/wt-scan"
@@ -666,15 +768,14 @@ run_gitleaks_scan() {
 # Stage 0: Fail-fast gitleaks preflight BEFORE runtime/test stages.
 if (( SKIP_GITLEAKS == 0 )); then
   run_stage "gitleaks override preflight" check_no_gitleaks_overrides
-  command -v gitleaks >/dev/null 2>&1 \
+  resolve_exec gitleaks >/dev/null \
     || die "gitleaks is required on PATH (pass --skip-gitleaks or FLEET_CI_SKIP_GITLEAKS=1 outside strict mode to bypass)"
-  detect_git_repo
 else
   warn "Skipping gitleaks secret scan (--skip-gitleaks / FLEET_CI_SKIP_GITLEAKS=1)"
 fi
 
 for tool in bash bun; do
-  command -v "$tool" >/dev/null 2>&1 || die "Required tool not found on PATH: $tool"
+  resolve_exec "$tool" >/dev/null || die "Required tool not found on PATH: $tool"
 done
 
 printf '[ci-local] repo=%s bun=%s strict=%d gitleaks=%d tmpdir=%s\n' \
@@ -718,6 +819,7 @@ check_syntax_and_data() {
     }
   ' -- "${ts_files[@]}"
 
+  [[ -d ".nfglyph-data" && ! -L ".nfglyph-data" ]] || die "Missing or symlinked .nfglyph-data directory"
   local data_file=".nfglyph-data/glyphs.json"
   [[ -f "$data_file" && ! -L "$data_file" ]] || die "Missing or symlinked $data_file"
   printf 'Validating %s...\n' "$data_file"
@@ -749,7 +851,7 @@ run_ci_local_tests() {
   TMPDIR="$CI_WORK/tmp" TMP="$CI_WORK/tmp" TEMP="$CI_WORK/tmp" \
     bash -- scripts/test-ci-local.sh
 }
-if (( SKIP_GITLEAKS == 1 )) && ! command -v gitleaks >/dev/null 2>&1; then
+if (( SKIP_GITLEAKS == 1 )) && ! resolve_exec gitleaks >/dev/null; then
   warn "Skipping scripts/test-ci-local.sh (--skip-gitleaks active and gitleaks is not on PATH)"
 else
   run_stage "scripts/test-ci-local.sh" run_ci_local_tests

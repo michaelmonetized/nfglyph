@@ -30,6 +30,7 @@ cleanup() {
     return "$rc"
   fi
   CLEANUP_DONE=1
+  trap '' INT TERM HUP
   set +e
   safe_rm_dir "${TEST_ROOT:-}"
   return "$rc"
@@ -37,7 +38,8 @@ cleanup() {
 
 on_signal() {
   local sig_rc="$1"
-  trap - INT TERM HUP
+  trap '' INT TERM HUP
+  set +e
   cleanup
   exit "$sig_rc"
 }
@@ -59,16 +61,33 @@ fail() {
 
 resolve_bin() {
   local name="$1"
-  local found=""
-  if found="$(command -v "$name" 2>/dev/null)"; then
-    readlink -f -- "$found"
-    return 0
+  local -a dirs=()
+  local d cand resolved
+  IFS=':' read -r -a dirs <<< "${PATH:-}"
+  if [[ -n "${HOME:-}" ]]; then
+    dirs+=("$HOME/.local/bin")
   fi
-  if [[ -n "${HOME:-}" && -x "$HOME/.local/bin/$name" ]]; then
-    readlink -f -- "$HOME/.local/bin/$name"
+  for d in "${dirs[@]+"${dirs[@]}"}"; do
+    [[ -n "$d" && "$d" == /* ]] || continue
+    case "$d" in
+      */mise/shims|*/mise/shims/|*/.asdf/shims|*/.asdf/shims/|*/.vite-plus/bin|*/.vite-plus/bin/)
+        continue
+        ;;
+    esac
+    cand="$d/$name"
+    [[ -f "$cand" && -x "$cand" ]] || continue
+    resolved="$(readlink -f -- "$cand" 2>/dev/null || true)"
+    [[ -n "$resolved" && -f "$resolved" && -x "$resolved" ]] || continue
+    case "$resolved" in
+      */mise/shims/*|*/.asdf/shims/*|*/.vite-plus/bin/*) continue ;;
+    esac
+    case "$(basename -- "$resolved")" in
+      mise|asdf|vp) continue ;;
+    esac
+    printf '%s\n' "$resolved"
     return 0
-  fi
-  fail "required host binary not found on PATH: $name"
+  done
+  fail "required non-shim host binary not found on PATH: $name"
 }
 
 REAL_BASH="$(resolve_bin bash)"
@@ -662,11 +681,86 @@ assert_rc 1 "non-git mode rejects FIFO non-regular file"
 assert_match "refusing non-regular file" "nongit FIFO msg"
 pass "O_NOFOLLOW symlink escape, broken symlink, symlinked ancestor dir, and FIFO rejection (git & non-git)"
 
-# 9. Same-repo recursion guard (_NFGLYPH_CI_ACTIVE_REPO)
+# 9. Same-repo recursion guard (_NFGLYPH_CI_ACTIVE_REPO) + R2 function scrub, shim & PATH hardening
 make_fixture_case "recursion-guard" 1 1 1
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "_NFGLYPH_CI_ACTIVE_REPO=$FX_REPO" --
 assert_rc 1 "same-repo recursion guard fails closed"
 assert_match "Refusing nested recursive invocation" "recursion guard msg"
-pass "same-repo recursion guard"
+
+# Inherited exported shell functions (BASH_FUNC_*), including shadowed set/read/builtin, must be scrubbed at startup.
+LAST_RC=0
+LAST_OUT="$(
+  env -i \
+    "HOME=$FX_HOME" \
+    "PATH=$FX_BIN" \
+    "LANG=C.UTF-8" \
+    "LC_ALL=C.UTF-8" \
+    "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" \
+    "_NFGLYPH_CI_ACTIVE_REPO=${_NFGLYPH_CI_ACTIVE_REPO:-$ROOT}" \
+    "$REAL_BASH" -c '
+      set() { echo "POISON_FN_SET" >&2; return 0; }
+      read() { return 1; }
+      builtin() { return 0; }
+      python3() { echo "POISON_FN_PYTHON3" >&2; exit 88; }
+      gitleaks() { echo "POISON_FN_GITLEAKS" >&2; exit 89; }
+      git() { echo "POISON_FN_GIT" >&2; exit 90; }
+      export -f set read builtin python3 gitleaks git
+      exec "$1" -- "$2"
+    ' _ "$REAL_BASH" "$CI_LOCAL" 2>&1
+)" || LAST_RC=$?
+assert_rc 0 "inherited exported shell functions (incl. set/read/builtin) scrubbed at startup"
+
+# Non-executable gitleaks shim and executable FIFO gitleaks must be rejected by resolve_exec.
+NONEXEC_BIN="$FX_DIR/nonexec-bin"
+make_stub_bin "$NONEXEC_BIN" 0 1
+printf '#!/usr/bin/env bash\nexit 0\n' > "$NONEXEC_BIN/gitleaks"
+chmod 0644 -- "$NONEXEC_BIN/gitleaks"
+run_ci "$FX_HOME" "$NONEXEC_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "non-executable gitleaks shim rejected"
+assert_match "gitleaks is required on PATH" "non-exec gitleaks msg"
+
+FIFO_BIN="$FX_DIR/fifo-bin"
+make_stub_bin "$FIFO_BIN" 0 1
+mkfifo "$FIFO_BIN/gitleaks"
+chmod 0755 -- "$FIFO_BIN/gitleaks"
+run_ci "$FX_HOME" "$FIFO_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "executable FIFO gitleaks rejected by resolve_exec"
+assert_match "gitleaks is required on PATH" "fifo gitleaks msg"
+
+# mise/shims/python3 poison shim must be skipped in favor of real python3, and mise-only python3 rejected.
+MISE_SHIMS="$FX_HOME/.local/share/mise/shims"
+mkdir -p -- "$MISE_SHIMS"
+printf '#!/usr/bin/env bash\necho "POISON_MISE_PY" >&2\nexit 77\n' > "$MISE_SHIMS/python3"
+chmod 0755 -- "$MISE_SHIMS/python3"
+run_ci "$FX_HOME" "$MISE_SHIMS:$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 0 "mise/shims/python3 bypassed in favor of real python3"
+
+NOPY_BIN="$FX_DIR/nopy-bin"
+make_stub_bin "$NOPY_BIN" 1 1
+rm -f -- "$NOPY_BIN/python3"
+run_ci "$FX_HOME" "$MISE_SHIMS:$NOPY_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "mise-only python3 rejected fail-closed"
+assert_match "Required non-shim tool not found on PATH: python3" "mise-only python3 msg"
+rm -rf -- "$MISE_SHIMS"
+
+# Relative PATH entries ('.') must be dropped so repo-local binaries never execute.
+printf '#!/usr/bin/env bash\necho "POISON_REL_GITLEAKS" >&2\nexit 66\n' > "$FX_REPO/gitleaks"
+chmod 0755 -- "$FX_REPO/gitleaks"
+LAST_RC=0
+LAST_OUT="$(
+  cd -- "$FX_REPO" && env -i \
+    "HOME=$FX_HOME" \
+    "PATH=.:$FX_BIN" \
+    "LANG=C.UTF-8" \
+    "LC_ALL=C.UTF-8" \
+    "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" \
+    "_NFGLYPH_CI_ACTIVE_REPO=${_NFGLYPH_CI_ACTIVE_REPO:-$ROOT}" \
+    "$REAL_BASH" -- "$CI_LOCAL" 2>&1
+)" || LAST_RC=$?
+rm -f -- "$FX_REPO/gitleaks"
+assert_rc 0 "relative PATH entry '.' dropped before tool execution"
+pass "same-repo recursion guard, BASH_FUNC scrub, non-exec/mise shim & relative PATH hardening"
 
 printf '\nALL %d NFGLYPH CI-LOCAL REGRESSION GROUPS PASSED\n' "$PASS_COUNT"
