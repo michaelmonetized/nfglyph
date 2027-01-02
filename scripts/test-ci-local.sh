@@ -76,7 +76,7 @@ _REQ_TEST_JOBS="${NFGLYPH_CI_TEST_JOBS:-}"
 builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST EXECIGNORE BASH_COMPAT \
   TAR_OPTIONS UNZIP UNZIPOPT GZIP BZIP BZIP2 XZ_OPT XZ_DEFAULTS \
   SHELLCHECK_OPTS UV_THREADPOOL_SIZE \
-  TEST_ROOT ACTIVE_CHILD_PID CLEANUP_DONE \
+  TMP TEMP TEST_ROOT ACTIVE_CHILD_PID CLEANUP_DONE \
   _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin \
   _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed
 for _t_var in \
@@ -2005,7 +2005,7 @@ done
 pass "adversarial Section 6/6e startup scrub, Bash 5.3 BASH_XTRACEFD FD-safety, smuggling, archive/Node/Bun/npm scrub, and hoisted bootstrap_path decoys"
 }
 
-# 11. Structural ae7559c startup/cleanup invariants, pre-FD-save varredir_close &
+# 11. Structural fleet-ci 629c5c2 startup/cleanup invariants, pre-FD-save varredir_close &
 #     bash_source_fullpath, EXECIGNORE scrub, and 2>&- / 1>&- + BASH_XTRACEFD=1|2 FD safety
 run_group_11() {
 make_fixture_case "sec11-preset-fd" 1 1 1
@@ -2114,6 +2114,32 @@ def check_common(path, label, is_ci_local):
         f"{label} on_signal() must use trap '' INT TERM HUP (never trap - INT)"
     )
 
+    # Post-startup static builtin unset -v -- CDPATH block parity (both ci-local.sh and test-ci-local.sh).
+    post_head = txt[exec_fd2_idx : txt.find("export PYTHONDONTWRITEBYTECODE=1")]
+    m_post_static = re.search(r"^builtin unset -v -- CDPATH(?:[^\n]*\\\n)*[^\n]*$", post_head, re.M)
+    assert m_post_static, f"{label} missing post-startup static builtin unset -v -- CDPATH block"
+    for cvar in (
+        "TMP", "TEMP",
+        "_fleet_ci_fd0", "_fleet_ci_fd1", "_fleet_ci_fd2", "_fleet_ci_fd2_closed",
+        "_fleet_ci_fn", "_fleet_ci_env", "_fleet_ci_env_bin",
+    ):
+        assert re.search(rf"\b{re.escape(cvar)}\b", m_post_static.group(0)), (
+            f"{label} post-startup static unset -v missing {cvar}"
+        )
+    if not is_ci_local:
+        for pvar in ("TMPDIR", "_NFGLYPH_CI_ACTIVE_REPO"):
+            assert not re.search(rf"\b{re.escape(pvar)}\b", m_post_static.group(0)), (
+                f"{label} post-startup static unset -v must NOT unset {pvar}"
+            )
+        for env_diag in (
+            "ERROR [test-ci-local]: required env binary not found for residual BASH_FUNC_* check",
+            "ERROR [test-ci-local]: refusing residual BASH_FUNC_* environment variable:",
+        ):
+            m_ed = re.search(re.escape(env_diag) + r"[^\n]*", txt[:exec_fd2_idx])
+            assert m_ed and ">&2 || builtin true" in m_ed.group(0), (
+                f"{label} unguarded startup diagnostic: {env_diag}"
+            )
+
     if is_ci_local:
         assert "trap - INT" not in txt, f"{label} must never contain trap - INT"
         assert "<<<" not in txt, f"{label} should contain zero <<< here-strings"
@@ -2124,19 +2150,41 @@ def check_common(path, label, is_ci_local):
         assert len(re.findall(r"<\s*<\(", txt[:exec_fd2_idx])) == 2, (
             f"{label} expected exactly 2 startup procsubs before exec 2>&-"
         )
+        for ivar in (
+            "SCRIPT_FILE", "INVOKED_FILE", "SCRIPT_DIR", "INVOKED_DIR",
+            "SCRIPT_REPO_PARENT", "SCRIPT_REPO_DIR", "_active_norm",
+            "_mk_dir", "_mk_rc", "_mk_canon", "_py_rc",
+            "_fleet_ci_fn", "_fleet_ci_env", "_fleet_ci_env_bin",
+        ):
+            assert re.search(rf"\b{re.escape(ivar)}\b", m_post_static.group(0)), (
+                f"{label} post-startup static unset -v missing {ivar}"
+            )
         assert 'INVOKED_SCRIPT="${0:-}"' in txt and 'validate_regular_file_py' in txt, (
             f"{label} missing validate_regular_file_py / INVOKED_SCRIPT guard"
         )
         assert '[[ "$INVOKED_DIR" == "$SCRIPT_DIR" && "$INVOKED_FILE" == "$SCRIPT_FILE" ]]' in txt, (
             f"{label} missing INVOKED_DIR + INVOKED_FILE equality check"
         )
-        py_blocks = re.findall(r"<<'PY'\n(.*?)\nPY\n", txt, re.S)
-        assert len(py_blocks) == 3, f"{label} expected exactly 3 inline Python blocks, got {len(py_blocks)}"
+        py_blocks = re.findall(r"<<'PY'[^\n]*\n(.*?)\nPY(?=\n|\Z)", txt, re.S)
+        inv_count = len(re.findall(r'"\$PYTHON3_BIN"\s+-I\s+-B\b', txt))
+        assert len(py_blocks) == 3 and len(py_blocks) == inv_count, (
+            f"{label} expected 3 inline Python heredocs matching invocations, got blocks={len(py_blocks)} inv={inv_count}"
+        )
+        assert not re.search(r'"\$PYTHON3_BIN"\s+-I\s+-B\s+-c\b', txt), (
+            f"{label} unexpected -I -B -c inline Python invocation"
+        )
+        assert "sys.stderr" not in txt, f"{label} must contain zero sys.stderr references"
         for idx, blk in enumerate(py_blocks, 1):
             assert "os.write(2, view)" in blk, f"{label} Python block {idx} missing direct os.write(2, view)"
             assert "sys.stderr" not in blk, f"{label} Python block {idx} must not reference sys.stderr"
-            assert not re.search(r'raise\s+SystemExit\(\s*["\']', blk), (
-                f"{label} Python block {idx} must not raise SystemExit(str)"
+            assert "SystemExit(" not in blk, f"{label} Python block {idx} must not raise string SystemExit"
+            assert not re.search(r"sys\.exit\s*\(\s*f?['\"]", blk), (
+                f"{label} Python block {idx} must not call string sys.exit"
+            )
+            hook_pos = blk.find("warnings.showwarning = _showwarning")
+            assert hook_pos >= 0, f"{label} Python block {idx} missing warnings.showwarning = _showwarning"
+            assert "sys.argv" not in blk[:hook_pos], (
+                f"{label} Python block {idx} accesses sys.argv before warnings.showwarning hook"
             )
         assert 'heavy_nested_dirs = {".git", "node_modules"}' in txt, (
             f"{label} copy_for_scan_batch must preserve heavy_nested_dirs = {{'.git', 'node_modules'}}"
@@ -2153,8 +2201,17 @@ def check_common(path, label, is_ci_local):
         assert len(re.findall(r'\|\| die "find failed while enumerating|\|\| die "find failed while checking', txt)) == 3, (
             f"{label} expected 3 find ... || die guards"
         )
-        assert '[[ -n "$GIT_BIN" && "$GIT_BIN" == /*/* ]]' in txt, (
-            f"{label} run_gitleaks_git missing GIT_BIN /*/* guard"
+        txt_lines = txt.splitlines()
+        git_sites = [i for i, l in enumerate(txt_lines) if 'GIT_BIN="$(resolve_nonshim git)"' in l]
+        assert len(git_sites) == 1, f"{label} expected 1 resolve_nonshim git site, found {len(git_sites)}"
+        for g_idx in git_sites:
+            g_win = "\n".join(txt_lines[g_idx : min(len(txt_lines), g_idx + 3)])
+            assert '[[ -n "$GIT_BIN" && "$GIT_BIN" == /*/* ]]' in g_win, (
+                f"{label}:{g_idx + 1} missing early GIT_BIN /*/* guard next to resolve_nonshim git"
+            )
+        m_rgg = re.search(r"^run_gitleaks_git\(\)\s*\{.*?^\}", txt, re.M | re.S)
+        assert m_rgg and '[[ -n "$GIT_BIN" && "$GIT_BIN" == /*/* ]]' in m_rgg.group(0), (
+            f"{label} missing GIT_BIN /*/* guard in run_gitleaks_git()"
         )
         for lineno, line in enumerate(txt.splitlines(), 1):
             stripped = line.lstrip()
@@ -2400,7 +2457,7 @@ for xfd in 2 1; do
     fail "11.4 1>&- --bogus-flag (xfd=$xfd) had FD warning on stderr: $(cat -- "$err_f")"
   fi
 done
-pass "ae7559c startup/cleanup invariants, pre-FD-save varredir_close & bash_source_fullpath, EXECIGNORE scrub, and 2>&- / 1>&- FD safety"
+pass "fleet-ci 629c5c2 startup/cleanup invariants, pre-FD-save varredir_close & bash_source_fullpath, EXECIGNORE scrub, and 2>&- / 1>&- FD safety"
 }
 
 # 12. Hoisted '//'-collapse caller & home_deferred_shims ordering, hostile/unset/trailing-slash HOME,
@@ -4187,12 +4244,1206 @@ grep -Fq 'RESOLVER_DOT_OK' "$out_f" || fail "17.3 resolver unit probe missing RE
 pass "hostile mktemp _mk_dir validation (both sites + call-2 cleanup + overlap), '..' traversal closure (dir+file), resolve_nonshim /./ & /../, and scratch hygiene"
 }
 
-# Run the 17 disjoint fixture groups with modest bounded concurrency (default 2
+# 18. Bidirectional _mk_dir repo-overlap containment across BOTH cleanup-owned sites
+#     (CI_TMPDIR & CI_WORK + Call-2 repo-protection), non-vacuous runtime error-path umask
+#     restoration across all branches, and early GIT_BIN /*/* + run_gitleaks_git() spy controls
+run_group_18() {
+make_fixture_case "sec18-bidir-git-umask" 1 1 0
+
+local out_f="$FX_DIR/g18.out"
+local err_f="$FX_DIR/g18.err"
+local active_repo="${_NFGLYPH_CI_ACTIVE_REPO:-$ROOT}"
+
+cp -- "$CI_LOCAL" "$FX_REPO/scripts/ci-local.sh"
+chmod 0755 -- "$FX_REPO/scripts/ci-local.sh"
+printf '#!%s\necho "18_CHILD_OK"\n' "$REAL_BASH" > "$FX_REPO/scripts/test-ci-local.sh"
+chmod 0755 -- "$FX_REPO/scripts/test-ci-local.sh"
+init_git_fixture "$FX_REPO"
+
+# 18.1 Bidirectional _mk_dir repo-overlap containment across BOTH cleanup-owned sites
+#      (Site 1 CI_TMPDIR with unset TMPDIR + Site 2 CI_WORK with adopted TMPDIR) and
+#      Call-2 unset-TMPDIR repo-protection with Call-1 CI_TMPDIR cleanup.
+local mk_bin="$FX_DIR/g18-mk-bin"
+local mk_state="$FX_DIR/g18-mk.count"
+local mk_tpl_log="$FX_DIR/g18-mk.tpl.log"
+make_bin_without "$FX_BIN" "$mk_bin" mktemp
+cat > "$mk_bin/mktemp" <<EOF
+#!${REAL_BASH}
+set -euo pipefail
+_tpl="\${@: -1}"
+if [[ -n "\${G18_MK_TPL_LOG:-}" ]]; then
+  ${REAL_PRINTF} '%s\n' "\$_tpl" >> "\$G18_MK_TPL_LOG"
+fi
+_cnt=0
+if [[ -f "\${G18_MK_STATE:-}" ]]; then
+  _cnt="\$(${REAL_CAT} -- "\$G18_MK_STATE")"
+fi
+_cnt=\$((_cnt + 1))
+if [[ -n "\${G18_MK_STATE:-}" ]]; then
+  ${REAL_PRINTF} '%d\n' "\$_cnt" > "\$G18_MK_STATE"
+fi
+if [[ -n "\${G18_MK_TARGET_CALL:-}" ]] && (( _cnt == G18_MK_TARGET_CALL )); then
+  ${REAL_PRINTF} '%s\n' "\${G18_MK_RET:-}"
+  exit 0
+fi
+exec "${REAL_MKTEMP}" "\$@"
+EOF
+chmod 0755 -- "$mk_bin/mktemp"
+
+local mk_home="$FX_DIR/g18-mk-home"
+local mk_adopted="$mk_home/adopted-tmp"
+mkdir -p -m 700 -- "$mk_home/.cache" "$mk_adopted"
+printf 'keep-adopted\n' > "$mk_adopted/keep.txt"
+
+# Site 1: CI_TMPDIR (unset TMPDIR, call 1) returning wrapper containing nested repo.
+local s1_wrap="$mk_home/.cache/nfglyph-ci.wrap"
+local s1_repo="$s1_wrap/repo"
+mkdir -p -m 700 -- "$s1_wrap"
+populate_stub_repo "$s1_repo"
+printf 'KEEP_SITE1_REPO\n' > "$s1_repo/keep-repo.txt"
+init_git_fixture "$s1_repo"
+rm -f -- "$mk_state" "$mk_tpl_log"
+run_adv none 20 "$FX_DIR" "$out_f" "$err_f" \
+  "HOME=$mk_home" "PATH=$mk_bin" \
+  "FLEET_CI_REPO_DIR=$s1_repo" "_NFGLYPH_CI_ACTIVE_REPO=$active_repo" \
+  "G18_MK_STATE=$mk_state" "G18_MK_TPL_LOG=$mk_tpl_log" \
+  "G18_MK_TARGET_CALL=1" "G18_MK_RET=$s1_wrap" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 1 )) || fail "18.1 Site 1 CI_TMPDIR overlap expected rc=1, got $LAST_RC err=$(cat -- "$err_f")"
+[[ "$(cat -- "$mk_state" 2>/dev/null || echo 0)" == "1" ]] \
+  || fail "18.1 Site 1 expected mk_count=1, got $(cat -- "$mk_state" 2>/dev/null || echo 0)"
+[[ "$(tail -n 1 -- "$mk_tpl_log" 2>/dev/null || true)" == "$mk_home/.cache/nfglyph-ci.XXXXXX" ]] \
+  || fail "18.1 Site 1 unexpected mktemp tpl: $(cat -- "$mk_tpl_log")"
+grep -Fq 'Refusing TMPDIR overlapping repository directory' "$err_f" \
+  || fail "18.1 Site 1 unexpected stderr: $(cat -- "$err_f")"
+[[ -f "$s1_repo/keep-repo.txt" ]] || fail "18.1 Site 1 destroyed nested REPO_DIR!"
+[[ "$(ls -A "$mk_home/.cache")" == "nfglyph-ci.wrap" ]] \
+  || fail "18.1 Site 1 leaked cache entries: $(ls -A "$mk_home/.cache")"
+safe_rm_dir "$s1_wrap"
+[[ -z "$(ls -A "$mk_home/.cache")" ]] || fail "18.1 Site 1 cache not empty after wrapper removal"
+
+# Site 2: CI_WORK (adopted TMPDIR inside HOME, call 1) returning wrapper containing nested repo.
+local s2_wrap="$mk_adopted/nfglyph-work.wrap"
+local s2_repo="$s2_wrap/repo"
+mkdir -p -m 700 -- "$s2_wrap"
+populate_stub_repo "$s2_repo"
+printf 'KEEP_SITE2_REPO\n' > "$s2_repo/keep-repo.txt"
+init_git_fixture "$s2_repo"
+rm -f -- "$mk_state" "$mk_tpl_log"
+run_adv none 20 "$FX_DIR" "$out_f" "$err_f" \
+  "HOME=$mk_home" "TMPDIR=$mk_adopted" "PATH=$mk_bin" \
+  "FLEET_CI_REPO_DIR=$s2_repo" "_NFGLYPH_CI_ACTIVE_REPO=$active_repo" \
+  "G18_MK_STATE=$mk_state" "G18_MK_TPL_LOG=$mk_tpl_log" \
+  "G18_MK_TARGET_CALL=1" "G18_MK_RET=$s2_wrap" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 1 )) || fail "18.1 Site 2 CI_WORK overlap expected rc=1, got $LAST_RC err=$(cat -- "$err_f")"
+[[ "$(cat -- "$mk_state" 2>/dev/null || echo 0)" == "1" ]] \
+  || fail "18.1 Site 2 expected mk_count=1, got $(cat -- "$mk_state" 2>/dev/null || echo 0)"
+[[ "$(tail -n 1 -- "$mk_tpl_log" 2>/dev/null || true)" == "$mk_adopted/nfglyph-work.XXXXXX" ]] \
+  || fail "18.1 Site 2 unexpected mktemp tpl: $(cat -- "$mk_tpl_log")"
+grep -Fq 'Refusing CI work directory overlapping repository directory' "$err_f" \
+  || fail "18.1 Site 2 unexpected stderr: $(cat -- "$err_f")"
+[[ -f "$s2_repo/keep-repo.txt" ]] || fail "18.1 Site 2 destroyed nested REPO_DIR!"
+[[ -f "$mk_adopted/keep.txt" ]] || fail "18.1 Site 2 destroyed adopted TMPDIR keep file!"
+safe_rm_dir "$s2_wrap"
+[[ "$(ls -A "$mk_adopted")" == "keep.txt" ]] || fail "18.1 Site 2 leaked in adopted TMPDIR: $(ls -A "$mk_adopted")"
+
+# Call-2 unset-TMPDIR repo-protection check: hostile mktemp returns $FX_REPO on call 2;
+# direct-child guard must fail closed without touching $FX_REPO and cleanup() must delete Call-1 CI_TMPDIR.
+rm -f -- "$mk_state" "$mk_tpl_log"
+run_adv none 20 "$FX_DIR" "$out_f" "$err_f" \
+  "HOME=$mk_home" "PATH=$mk_bin" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_NFGLYPH_CI_ACTIVE_REPO=$active_repo" \
+  "G18_MK_STATE=$mk_state" "G18_MK_TPL_LOG=$mk_tpl_log" \
+  "G18_MK_TARGET_CALL=2" "G18_MK_RET=$FX_REPO" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 1 )) || fail "18.1 Call-2 repo-return expected rc=1, got $LAST_RC err=$(cat -- "$err_f")"
+[[ "$(cat -- "$mk_state" 2>/dev/null || echo 0)" == "2" ]] \
+  || fail "18.1 Call-2 repo-return expected mk_count=2, got $(cat -- "$mk_state" 2>/dev/null || echo 0)"
+grep -Fq 'Failed to create private work directory' "$err_f" \
+  || fail "18.1 Call-2 repo-return unexpected stderr: $(cat -- "$err_f")"
+[[ -f "$FX_REPO/nfglyph" && -f "$FX_REPO/lib/core.ts" ]] || fail "18.1 Call-2 repo-return destroyed FX_REPO!"
+[[ -z "$(ls -A "$mk_home/.cache")" ]] || fail "18.1 Call-2 repo-return leaked Call-1 CI_TMPDIR: $(ls -A "$mk_home/.cache")"
+
+# 18.2 Non-vacuous runtime error-path umask restoration probe across verbatim extracted Site 1 (CI_TMPDIR)
+#      and Site 2 (CI_WORK, all 4 error branches + happy path). Proves umask 077 WAS entered (INSIDE_UMASK=0077)
+#      and restored to caller umask 0022 (EXIT_UMASK=0022) on every die/exit branch.
+local umask_probe_dir="$FX_DIR/g18-umask"
+local umask_probe_sh="$FX_DIR/g18-umask-probe.sh"
+local umask_inside_log="$FX_DIR/g18-umask.inside"
+local umask_exit_log="$FX_DIR/g18-umask.exit"
+local umask_mk_stub="$FX_DIR/g18-umask-mktemp"
+mkdir -p -m 700 -- "$umask_probe_dir/cache" "$umask_probe_dir/base"
+cat > "$umask_mk_stub" <<EOF
+#!${REAL_BASH}
+set -euo pipefail
+${REAL_PRINTF} 'MK=%s\n' "\$(umask)" >> "\$PROBE_INSIDE_LOG"
+case "\${PROBE_MK_MODE:-real}" in
+  fail) exit 1 ;;
+  ret) ${REAL_PRINTF} '%s\n' "\$PROBE_MK_RET"; exit 0 ;;
+  *) exec "${REAL_MKTEMP}" "\$@" ;;
+esac
+EOF
+chmod 0755 -- "$umask_mk_stub"
+
+"$REAL_PYTHON3" -I -B - "$CI_LOCAL" "$umask_probe_sh" "$REAL_BASH" <<'PY'
+import sys
+
+ci_local, out_path, real_bash = sys.argv[1:4]
+lines = open(ci_local, encoding="utf-8").read().splitlines()
+
+# Site 1: old_umask="$(umask)" ... BASE_TMPDIR="$CI_TMPDIR" (stop before `fi`)
+s1_idx = next(i for i, l in enumerate(lines) if '"$cache_canon/nfglyph-ci.XXXXXX"' in l)
+s1_start = next(i for i in range(s1_idx, -1, -1) if 'old_umask="$(umask)"' in lines[i])
+s1_end = next(i for i in range(s1_idx, len(lines)) if 'BASE_TMPDIR="$CI_TMPDIR"' in lines[i])
+site1_code = "\n".join(lines[s1_start : s1_end + 1])
+
+# Site 2: old_umask="$(umask)" ... final `umask "$old_umask"` right before `export TMPDIR=`
+s2_idx = next(i for i, l in enumerate(lines) if '"$BASE_TMPDIR/nfglyph-work.XXXXXX"' in l)
+s2_start = next(i for i in range(s2_idx, -1, -1) if 'old_umask="$(umask)"' in lines[i])
+s2_end = next(i for i in range(s2_idx, len(lines)) if 'export TMPDIR="$CI_WORK/tmp"' in lines[i]) - 1
+while s2_end > s2_start and not lines[s2_end].strip():
+    s2_end -= 1
+assert lines[s2_end].strip() == 'umask "$old_umask"', f"unexpected Site 2 end line: {lines[s2_end]!r}"
+site2_code = "\n".join(lines[s2_start : s2_end + 1])
+
+script = f"""#!{real_bash}
+set -euo pipefail
+umask 0022
+_record_exit_umask() {{
+  local _rc=$?
+  printf 'EXIT=%s\\n' "$(umask)" > "$PROBE_EXIT_LOG"
+  return "$_rc"
+}}
+trap _record_exit_umask EXIT
+die() {{
+  printf 'ERROR [ci-local]: %s\\n' "$*" >&2 || true
+  exit 1
+}}
+validate_dir_py() {{
+  printf 'PY=%s\\n' "$(umask)" >> "$PROBE_INSIDE_LOG"
+  case "${{PROBE_PY_MODE:-echo}}" in
+    rc7) return 7 ;;
+    mismatch) printf '%s' "/nonexistent/mismatch-canon"; return 0 ;;
+    *) printf '%s' "$2"; return 0 ;;
+  esac
+}}
+MKTEMP_BIN="$PROBE_MK_STUB"
+REPO_DIR="$PROBE_REPO_DIR"
+cache_canon="$PROBE_CACHE_CANON"
+BASE_TMPDIR="$PROBE_BASE_TMPDIR"
+CI_TMPDIR=""
+CI_WORK=""
+EMPTY_IGNORE=""
+case "$1" in
+  site1)
+{site1_code}
+    ;;
+  site2)
+{site2_code}
+    ;;
+  *) exit 2 ;;
+esac
+"""
+with open(out_path, "w", encoding="utf-8") as fp:
+    fp.write(script)
+PY
+chmod 0755 -- "$umask_probe_sh"
+
+local u_s1_ov="$umask_probe_dir/cache/nfglyph-ci.ov01"
+local u_s1_repo="$u_s1_ov/repo"
+local u_s2_ov="$umask_probe_dir/base/nfglyph-work.ov01"
+local u_s2_repo="$u_s2_ov/repo"
+mkdir -p -m 700 -- "$u_s1_repo" "$u_s2_repo"
+
+run_umask_case() {
+  local label="$1" site="$2" mk_mode="$3" mk_ret="$4" py_mode="$5" repo_arg="$6" want_rc="$7" want_err="$8" want_py_umask="$9"
+  rm -f -- "$umask_inside_log" "$umask_exit_log"
+  run_adv none 15 "$FX_DIR" "$out_f" "$err_f" \
+    "PATH=/usr/bin:/bin" \
+    "PROBE_INSIDE_LOG=$umask_inside_log" \
+    "PROBE_EXIT_LOG=$umask_exit_log" \
+    "PROBE_MK_STUB=$umask_mk_stub" \
+    "PROBE_MK_MODE=$mk_mode" \
+    "PROBE_MK_RET=$mk_ret" \
+    "PROBE_PY_MODE=$py_mode" \
+    "PROBE_REPO_DIR=$repo_arg" \
+    "PROBE_CACHE_CANON=$umask_probe_dir/cache" \
+    "PROBE_BASE_TMPDIR=$umask_probe_dir/base" \
+    -- "$REAL_BASH" -- "$umask_probe_sh" "$site"
+  (( LAST_RC == want_rc )) || fail "18.2 ($label) expected rc=$want_rc, got $LAST_RC err=$(cat -- "$err_f")"
+  grep -Fxq 'MK=0077' "$umask_inside_log" \
+    || fail "18.2 ($label) vacuous: umask 077 was NOT active during mktemp: $(cat -- "$umask_inside_log" 2>/dev/null || true)"
+  if [[ -n "$want_py_umask" ]]; then
+    grep -Fxq "PY=$want_py_umask" "$umask_inside_log" \
+      || fail "18.2 ($label) expected PY=$want_py_umask in validate_dir_py: $(cat -- "$umask_inside_log" 2>/dev/null || true)"
+  fi
+  grep -Fxq 'EXIT=0022' "$umask_exit_log" \
+    || fail "18.2 ($label) failed to restore caller umask 0022 on exit: $(cat -- "$umask_exit_log" 2>/dev/null || true)"
+  if [[ -n "$want_err" ]]; then
+    grep -Fq "$want_err" "$err_f" || fail "18.2 ($label) expected stderr '$want_err', got: $(cat -- "$err_f")"
+  fi
+}
+
+# Site 1 (CI_TMPDIR): umask restored immediately after mktemp (so validate_dir_py already sees 0022)
+run_umask_case "site1-mkfail"   site1 fail ""         echo     "$FX_REPO"   1 "Failed to create private temporary directory" ""
+run_umask_case "site1-pyrc7"    site1 ret  "$u_s1_ov" rc7      "$FX_REPO"   7 "" "0022"
+run_umask_case "site1-overlap"  site1 ret  "$u_s1_ov" echo     "$u_s1_repo" 1 "Refusing TMPDIR overlapping repository directory" "0022"
+
+# Site 2 (CI_WORK): umask 077 stays active across validate_dir_py (PY=0077) and restores 0022 on ALL 4 error branches + happy path
+run_umask_case "site2-mkfail"   site2 fail ""         echo     "$FX_REPO"   1 "Failed to create private work directory" ""
+run_umask_case "site2-pyrc7"    site2 ret  "$u_s2_ov" rc7      "$FX_REPO"   7 "" "0077"
+run_umask_case "site2-mismatch" site2 ret  "$u_s2_ov" mismatch "$FX_REPO"   1 "Failed to validate private work directory" "0077"
+run_umask_case "site2-overlap"  site2 ret  "$u_s2_ov" echo     "$u_s2_repo" 1 "Refusing CI work directory overlapping repository directory" "0077"
+run_umask_case "site2-happy"    site2 real ""         echo     "$FX_REPO"   0 "" "0077"
+local happy_work=""
+happy_work="$(find "$umask_probe_dir/base" -maxdepth 1 -mindepth 1 -name 'nfglyph-work.*' ! -name 'nfglyph-work.ov01' | head -n 1)"
+[[ -n "$happy_work" && -f "$happy_work/empty.gitleaksignore" ]] || fail "18.2 site2-happy did not create EMPTY_IGNORE"
+[[ "$(stat -c '%a' -- "$happy_work/empty.gitleaksignore")" == "600" ]] \
+  || fail "18.2 site2-happy EMPTY_IGNORE mode expected 600, got $(stat -c '%a' -- "$happy_work/empty.gitleaksignore")"
+[[ "$(stat -c '%a' -- "$happy_work/tmp")" == "700" ]] \
+  || fail "18.2 site2-happy CI_WORK/tmp mode expected 700, got $(stat -c '%a' -- "$happy_work/tmp")"
+safe_rm_dir "$umask_probe_dir"
+rm -f -- "$umask_probe_sh" "$umask_inside_log" "$umask_exit_log" "$umask_mk_stub"
+
+# 18.3 Non-vacuous early GIT_BIN /*/* validation in verbatim extracted detect_git_repo() +
+#      defense-in-depth run_gitleaks_git() spy controls.
+local spy_git_dir="$FX_DIR/g18-spy-git-bin"
+local spy_git_log="$FX_DIR/g18-spy-git.log"
+mkdir -p -m 700 -- "$spy_git_dir"
+cat > "$spy_git_dir/git" <<EOF
+#!${REAL_BASH}
+${REAL_PRINTF} 'SPY_GIT_HIT %s\n' "\$*" >> "${spy_git_log}"
+${REAL_PRINTF} '%s\n' "${FX_REPO}"
+exit 0
+EOF
+chmod 0755 -- "$spy_git_dir/git"
+cp -- "$spy_git_dir/git" "$FX_REPO/spy-git"
+chmod 0755 -- "$FX_REPO/spy-git"
+
+local detect_probe="$FX_DIR/g18-detect-git-probe.sh"
+{
+  printf '#!%s\nset -euo pipefail\n' "$REAL_BASH"
+  "$REAL_PYTHON3" -I -B - "$CI_LOCAL" <<'PY'
+import re, sys
+txt = open(sys.argv[1], encoding="utf-8").read()
+for fn in ("die", "validate_dir_py", "detect_git_repo"):
+    m = re.search(rf"^{fn}\(\)\s*\{{.*?^\}}", txt, re.M | re.S)
+    assert m, f"{fn}() not found"
+    sys.stdout.write(m.group(0) + "\n")
+PY
+  cat <<'EOF'
+PYTHON3_BIN="$PROBE_PYTHON_BIN"
+REPO_DIR="$PROBE_REPO_DIR"
+resolve_nonshim() {
+  [[ "${1:-}" == "git" ]] || return 1
+  printf '%s' "$PROBE_GIT_RETURN"
+}
+cd -- "$REPO_DIR"
+detect_git_repo
+printf 'IN_GIT_REPO=%d GIT_BIN=%s\n' "$IN_GIT_REPO" "$GIT_BIN"
+EOF
+} > "$detect_probe"
+chmod 0755 -- "$detect_probe"
+
+local bad_git=""
+for bad_git in "/git" "git" "./spy-git" "" "/"; do
+  rm -f -- "$spy_git_log"
+  run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
+    "PATH=$spy_git_dir:/usr/bin:/bin" \
+    "PROBE_PYTHON_BIN=$REAL_PYTHON3" \
+    "PROBE_REPO_DIR=$FX_REPO" \
+    "PROBE_GIT_RETURN=$bad_git" \
+    -- "$REAL_BASH" -- "$detect_probe"
+  (( LAST_RC == 1 )) || fail "18.3 detect_git_repo bad GIT_BIN='$bad_git' expected rc=1, got $LAST_RC out=$(cat -- "$out_f") err=$(cat -- "$err_f")"
+  grep -Fq "Invalid GIT_BIN path: $bad_git" "$err_f" \
+    || fail "18.3 detect_git_repo bad GIT_BIN='$bad_git' unexpected stderr: $(cat -- "$err_f")"
+  if grep -Fq "Failed to inspect git repository" "$err_f"; then
+    fail "18.3 detect_git_repo bad GIT_BIN='$bad_git' reached git rev-parse instead of failing early!"
+  fi
+  [[ ! -s "$spy_git_log" ]] || fail "18.3 detect_git_repo bad GIT_BIN='$bad_git' executed spy git: $(cat -- "$spy_git_log")"
+done
+rm -f -- "$FX_REPO/spy-git" "$spy_git_log"
+
+run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
+  "PATH=$spy_git_dir:/usr/bin:/bin" \
+  "PROBE_PYTHON_BIN=$REAL_PYTHON3" \
+  "PROBE_REPO_DIR=$FX_REPO" \
+  "PROBE_GIT_RETURN=$REAL_GIT" \
+  -- "$REAL_BASH" -- "$detect_probe"
+(( LAST_RC == 0 )) || fail "18.3 detect_git_repo positive control GIT_BIN='$REAL_GIT' failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+grep -Fxq "IN_GIT_REPO=1 GIT_BIN=$REAL_GIT" "$out_f" \
+  || fail "18.3 detect_git_repo positive control unexpected stdout: $(cat -- "$out_f")"
+[[ ! -s "$spy_git_log" ]] || fail "18.3 detect_git_repo positive control unexpectedly executed spy git"
+
+# Defense-in-depth run_gitleaks_git() spy control (rejects bad GIT_BIN before spy gitleaks;
+# valid GIT_BIN prepends ${GIT_BIN%/*}: to PATH and unsets GITLEAKS_CONFIG / GITLEAKS_CONFIG_TOML).
+local rgg_work="$FX_DIR/g18-rgg-work"
+local rgg_spy="$FX_DIR/g18-rgg-spy-gitleaks"
+local rgg_log="$FX_DIR/g18-rgg-spy.log"
+local rgg_probe="$FX_DIR/g18-rgg-probe.sh"
+mkdir -p -m 700 -- "$rgg_work/tmp"
+: > "$rgg_work/empty.gitleaksignore"
+cat > "$rgg_spy" <<EOF
+#!${REAL_BASH}
+${REAL_PRINTF} 'PATH=%s CFG=%s TOML=%s ARGS=%s\n' \
+  "\${PATH:-}" "\${GITLEAKS_CONFIG-UNSET}" "\${GITLEAKS_CONFIG_TOML-UNSET}" "\$*" >> "${rgg_log}"
+exit 0
+EOF
+chmod 0755 -- "$rgg_spy"
+{
+  printf '#!%s\nset -euo pipefail\n' "$REAL_BASH"
+  "$REAL_PYTHON3" -I -B - "$CI_LOCAL" <<'PY'
+import re, sys
+txt = open(sys.argv[1], encoding="utf-8").read()
+for fn in ("die", "run_gitleaks_git"):
+    m = re.search(rf"^{fn}\(\)\s*\{{.*?^\}}", txt, re.M | re.S)
+    assert m, f"{fn}() not found"
+    sys.stdout.write(m.group(0) + "\n")
+PY
+  cat <<EOF
+ENV_BIN="${FX_BIN}/env"
+CI_WORK="${rgg_work}"
+EMPTY_IGNORE="${rgg_work}/empty.gitleaksignore"
+GITLEAKS_BIN="${rgg_spy}"
+GIT_BIN="\$PROBE_GIT_BIN"
+run_gitleaks_git --staged
+EOF
+} > "$rgg_probe"
+chmod 0755 -- "$rgg_probe"
+
+for bad_git in "/git" "git" "./spy-git" "" "/"; do
+  rm -f -- "$rgg_log"
+  run_adv none 15 "$FX_DIR" "$out_f" "$err_f" \
+    "PATH=/usr/bin:/bin" "PROBE_GIT_BIN=$bad_git" \
+    -- "$REAL_BASH" -- "$rgg_probe"
+  (( LAST_RC == 1 )) || fail "18.3 run_gitleaks_git bad GIT_BIN='$bad_git' expected rc=1, got $LAST_RC"
+  grep -Fq "Invalid GIT_BIN path: $bad_git" "$err_f" \
+    || fail "18.3 run_gitleaks_git bad GIT_BIN='$bad_git' unexpected stderr: $(cat -- "$err_f")"
+  [[ ! -s "$rgg_log" ]] || fail "18.3 run_gitleaks_git bad GIT_BIN='$bad_git' invoked spy gitleaks!"
+done
+
+rm -f -- "$rgg_log"
+run_adv none 15 "$FX_DIR" "$out_f" "$err_f" \
+  "PATH=/usr/bin:/bin" "PROBE_GIT_BIN=$FX_BIN/git" \
+  "GITLEAKS_CONFIG=/bad/gitleaks.toml" "GITLEAKS_CONFIG_TOML=/bad/toml" \
+  -- "$REAL_BASH" -- "$rgg_probe"
+(( LAST_RC == 0 )) || fail "18.3 run_gitleaks_git valid GIT_BIN failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+[[ -s "$rgg_log" ]] || fail "18.3 run_gitleaks_git valid GIT_BIN did not invoke spy gitleaks"
+grep -Fq "PATH=${FX_BIN}:" "$rgg_log" \
+  || fail "18.3 run_gitleaks_git did not prepend GIT_BIN dir to PATH: $(cat -- "$rgg_log")"
+grep -Fq "CFG=UNSET TOML=UNSET" "$rgg_log" \
+  || fail "18.3 run_gitleaks_git did not scrub GITLEAKS_CONFIG*: $(cat -- "$rgg_log")"
+
+[[ -z "$(ls -A "$mk_home/.cache")" ]] || fail "18.3 leaked in mk_home/.cache: $(ls -A "$mk_home/.cache")"
+[[ "$(ls -A "$mk_adopted")" == "keep.txt" ]] || fail "18.3 leaked in mk_adopted: $(ls -A "$mk_adopted")"
+pass "bidirectional _mk_dir repo-overlap (CI_TMPDIR & CI_WORK + Call-2 repo protection), runtime error-path umask restoration, and early GIT_BIN /*/* + run_gitleaks_git() spy controls"
+}
+
+# 19. All-3-block 5-mode warnings.showwarning direct-FD-2 CPython 120 regression matrix
+#     (positive controls, epipe, rdonly_fd2, closed_fd2, open_fd2, and explicit file=io.StringIO() passthrough)
+run_group_19() {
+make_fixture_case "sec19-warn-matrix" 1 1 0
+
+local out_f="$FX_DIR/g19.out"
+local err_f="$FX_DIR/g19.err"
+local warn_driver="$FX_DIR/sec19-warn-driver.py"
+cat > "$warn_driver" <<'PY'
+import os
+import re
+import signal
+import subprocess
+import sys
+
+py_bin, ci_local = sys.argv[1], sys.argv[2]
+active_proc = None
+
+
+def _kill_active():
+    global active_proc
+    if active_proc is not None and active_proc.poll() is None:
+        try:
+            os.killpg(active_proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            active_proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(active_proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                active_proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        active_proc = None
+
+
+def _on_sig(signum, _frame):
+    _kill_active()
+    raise SystemExit(128 + signum)
+
+
+for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(_sig, _on_sig)
+
+
+def fail(msg):
+    sys.stderr.write(f"19 failure: {msg}\n")
+    sys.exit(1)
+
+
+def extract_blocks(path):
+    text = open(path, encoding="utf-8").read()
+    blocks = []
+    for m in re.finditer(r"<<'PY'[^\n]*\n(.*?)\nPY(?=\n|\Z)", text, re.S):
+        blocks.append((m.start(), "PY", m.group(1)))
+    for m in re.finditer(r"-I -B -c(?:\s*\\\n)?\s+'(.*?)'", text, re.S):
+        blocks.append((m.start(), "-c", m.group(1)))
+    blocks.sort(key=lambda item: item[0])
+    inv_count = len(re.findall(r'"\$PYTHON3_BIN"\s+-I\s+-B\b', text))
+    if len(blocks) != 3 or len(blocks) != inv_count:
+        fail(f"extracted {len(blocks)} blocks, expected 3, PYTHON3_BIN invocations={inv_count}")
+    if any(tag == "-c" for _, tag, _ in blocks):
+        fail("unexpected -I -B -c inline Python invocation in scripts/ci-local.sh")
+    return [(tag, body) for _, tag, body in blocks]
+
+
+def run_py(code, mode):
+    global active_proc
+    r_fd = w_fd = rdonly_fd = -1
+    stderr_arg = subprocess.PIPE
+    preexec = None
+    if mode == "epipe":
+        r_fd, w_fd = os.pipe()
+        os.close(r_fd)
+        r_fd = -1
+        stderr_arg = w_fd
+
+        def _pre():
+            signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+        preexec = _pre
+    elif mode == "rdonly_fd2":
+        rdonly_fd = os.open("/dev/null", os.O_RDONLY)
+        stderr_arg = rdonly_fd
+    elif mode == "closed_fd2":
+        stderr_arg = None
+
+        def _pre():
+            try:
+                os.close(2)
+            except OSError:
+                pass
+
+        preexec = _pre
+    elif mode == "open_fd2":
+        stderr_arg = subprocess.PIPE
+    else:
+        fail(f"unknown mode: {mode}")
+
+    try:
+        proc = subprocess.Popen(
+            [py_bin, "-I", "-B", "-c", code],
+            env={"PATH": "/usr/bin:/bin"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr_arg,
+            close_fds=True,
+            start_new_session=True,
+            preexec_fn=preexec,
+        )
+        active_proc = proc
+        if w_fd >= 0:
+            os.close(w_fd)
+            w_fd = -1
+        if rdonly_fd >= 0:
+            os.close(rdonly_fd)
+            rdonly_fd = -1
+        try:
+            out, err = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.communicate(timeout=5)
+            active_proc = None
+            return 124, b"", b"TIMEOUT"
+        active_proc = None
+        rc = 128 - proc.returncode if proc.returncode < 0 else proc.returncode
+        return rc, out or b"", err or b""
+    finally:
+        _kill_active()
+        for fd in (r_fd, w_fd, rdonly_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+# Positive controls: unhooked warnings.warn() MUST exit 120 under BOTH EPIPE and O_RDONLY FD 2.
+pc_code = 'import warnings\nwarnings.simplefilter("always")\nwarnings.warn("unhooked-pc", UserWarning)\n'
+for pc_mode in ("epipe", "rdonly_fd2"):
+    rc, _, _ = run_py(pc_code, pc_mode)
+    if rc != 120:
+        fail(f"positive control ({pc_mode}) expected rc=120, got {rc}")
+
+hook_marker = "warnings.showwarning = _showwarning"
+blocks = extract_blocks(ci_local)
+for idx, (tag, block) in enumerate(blocks, 1):
+    pos = block.find(hook_marker)
+    if pos < 0:
+        fail(f"block #{idx} ({tag}): missing '{hook_marker}'")
+    preamble = block[: pos + len(hook_marker)] + "\n"
+    if "sys.argv" in preamble:
+        fail(f"block #{idx} ({tag}): sys.argv referenced before warnings.showwarning hook")
+
+    warn_payload = (
+        preamble
+        + 'warnings.simplefilter("always")\n'
+        + 'warnings.warn("nfglyph-ci-warn-probe", UserWarning)\n'
+    )
+    # Mode 1: EPIPE -> rc == 0 (never 120), zero stdout contamination
+    rc, out, _ = run_py(warn_payload, "epipe")
+    if rc != 0 or out != b"":
+        fail(f"block #{idx} ({tag}, epipe) expected rc=0 & empty stdout, got rc={rc} out={out!r}")
+    # Mode 2: O_RDONLY FD 2 -> rc == 0 (never 120), zero stdout contamination
+    rc, out, _ = run_py(warn_payload, "rdonly_fd2")
+    if rc != 0 or out != b"":
+        fail(f"block #{idx} ({tag}, rdonly_fd2) expected rc=0 & empty stdout, got rc={rc} out={out!r}")
+    # Mode 3: 2>&- (closed FD 2) -> rc == 0 (EBADF caught), zero stdout contamination
+    rc, out, _ = run_py(warn_payload, "closed_fd2")
+    if rc != 0 or out != b"":
+        fail(f"block #{idx} ({tag}, closed_fd2) expected rc=0 & empty stdout, got rc={rc} out={out!r}")
+    # Mode 4: open FD 2 -> rc == 0, empty stdout, and warning emitted on stderr
+    rc, out, err = run_py(warn_payload, "open_fd2")
+    if rc != 0 or out != b"" or b"nfglyph-ci-warn-probe" not in err:
+        fail(f"block #{idx} ({tag}, open_fd2) expected rc=0, empty stdout & probe on stderr, got rc={rc} out={out!r} err={err!r}")
+    # Mode 5: explicit file=io.StringIO() under BOTH open FD 2 (stderr == b"") and EPIPE (rc == 0)
+    explicit_payload = (
+        preamble
+        + "import io as _io\n"
+        + "_buf = _io.StringIO()\n"
+        + 'warnings.showwarning("nfglyph-ci-explicit-probe", UserWarning, "probe.py", 1, file=_buf)\n'
+        + 'assert "nfglyph-ci-explicit-probe" in _buf.getvalue(), f"missing explicit warning: {_buf.getvalue()!r}"\n'
+    )
+    rc, out, err = run_py(explicit_payload, "open_fd2")
+    if rc != 0 or out != b"" or err != b"":
+        fail(f"block #{idx} ({tag}, explicit/open_fd2) expected rc=0 & empty stdout/stderr, got rc={rc} out={out!r} err={err!r}")
+    rc, out, _ = run_py(explicit_payload, "epipe")
+    if rc != 0 or out != b"":
+        fail(f"block #{idx} ({tag}, explicit/epipe) expected rc=0 & empty stdout, got rc={rc} out={out!r}")
+PY
+
+run_adv none 45 "$FX_DIR" "$out_f" "$err_f" \
+  "PATH=/usr/bin:/bin" \
+  -- "$REAL_PYTHON3" -I -B -- "$warn_driver" "$REAL_PYTHON3" "$CI_LOCAL"
+(( LAST_RC == 0 )) || fail "19 all-3-block 5-mode warnings.showwarning matrix failed (rc=$LAST_RC): $(cat -- "$err_f")"
+rm -f -- "$warn_driver"
+pass "all-3-block 5-mode warnings.showwarning direct-FD-2 CPython 120 matrix (including explicit file= passthrough)"
+}
+
+# 20. BaseException/KeyboardInterrupt _safe_close() raw-FD ownership & nested multi-FD finally
+#     cascade sweep, depth-3 fail-closed in-repo leaf-symlink check, and ast.parse()/structural audit
+run_group_20() {
+make_fixture_case "sec20-fd-ast" 1 1 0
+
+local out_f="$FX_DIR/g20.out"
+local err_f="$FX_DIR/g20.err"
+
+# 20.1 BaseException/KeyboardInterrupt _safe_close() raw-FD ownership & nested multi-FD finally sweep
+local fd_dir="$FX_DIR/fd-ownership"
+mkdir -p -m 700 -- "$fd_dir"
+local fd_driver="$FX_DIR/sec20-fd-driver.py"
+cat > "$fd_driver" <<'PY'
+import errno
+import io
+import os
+import re
+import shutil
+import sys
+import warnings
+
+fd_dir, ci_local = sys.argv[1], sys.argv[2]
+
+
+def fail(msg):
+    sys.stderr.write(f"20.1 failure: {msg}\n")
+    sys.exit(1)
+
+
+def open_fds():
+    return {int(x) for x in os.listdir("/proc/self/fd") if x.isdigit()}
+
+
+def extract_heredoc_after(path, fn_marker):
+    text = open(path, encoding="utf-8").read()
+    idx = text.find(fn_marker)
+    if idx < 0:
+        fail(f"{path}: marker not found: {fn_marker}")
+    m = re.search(r"<<'PY'[^\n]*\n(.*?)\nPY(?=\n|\Z)", text[idx:], re.S)
+    if not m:
+        fail(f"{path}: heredoc not found after {fn_marker}")
+    return m.group(1)
+
+
+# 1) Positive control: close-before-swap MUST raise EBADF masking KeyboardInterrupt AND leak next_fd.
+def _run_pc():
+    pc_root = os.path.join(fd_dir, "pc-swap")
+    os.makedirs(os.path.join(pc_root, "a", "b"), exist_ok=True)
+    real_close = os.close
+    before_pc = open_fds()
+    pc_ebadf = False
+    leaked = set()
+    try:
+        def _pc_buggy(root):
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            cur_fd = os.open(root, flags)
+            try:
+                for part in ("a", "b"):
+                    next_fd = os.open(part, flags, dir_fd=cur_fd)
+                    os.close(cur_fd)
+                    cur_fd = next_fd
+            finally:
+                os.close(cur_fd)
+
+        close_calls = 0
+
+        def _pc_close(fd):
+            nonlocal close_calls
+            close_calls += 1
+            real_close(fd)
+            if close_calls == 1:
+                raise KeyboardInterrupt("pc-inject")
+
+        os.close = _pc_close
+        try:
+            _pc_buggy(pc_root)
+        except OSError as exc:
+            if exc.errno == errno.EBADF:
+                pc_ebadf = True
+        finally:
+            os.close = real_close
+    finally:
+        after_pc = open_fds()
+        leaked = after_pc - before_pc
+        for lfd in leaked:
+            try:
+                real_close(lfd)
+            except OSError:
+                pass
+        shutil.rmtree(pc_root, ignore_errors=True)
+
+    if not pc_ebadf or not leaked:
+        fail(f"close-before-swap positive control failed: pc_ebadf={pc_ebadf} leaked={leaked}")
+
+
+_run_pc()
+
+cfs_src = extract_heredoc_after(ci_local, "copy_for_scan_batch()")
+cfs_code = compile(cfs_src, "nfglyph:copy_for_scan_batch", "exec")
+
+t_repo = os.path.join(fd_dir, "repo")
+t_scan = os.path.join(fd_dir, "scan")
+t_list = os.path.join(fd_dir, "untracked.nul")
+t_sym_list = os.path.join(fd_dir, "sym-untracked.nul")
+payload_bytes = b"hello-nfglyph-fd-sweep\n"
+os.makedirs(os.path.join(t_repo, "a", "b", "c"), exist_ok=True)
+with open(os.path.join(t_repo, "a", "b", "c", "file.txt"), "wb") as f:
+    f.write(payload_bytes)
+with open(t_list, "wb") as f:
+    f.write(b"a/b/c/file.txt\0")
+# In-repo leaf symlink (target 'file.txt' inside same repo dir) distinguishes nfglyph's
+# strict fail-closed O_NOFOLLOW policy (SystemExit(1)) from fleet-ci's benign leaf-symlink skip.
+os.symlink("file.txt", os.path.join(t_repo, "a", "b", "c", "sym.txt"))
+with open(t_sym_list, "wb") as f:
+    f.write(b"a/b/c/sym.txt\0")
+
+
+def reset_scan():
+    shutil.rmtree(t_scan, ignore_errors=True)
+    os.makedirs(t_scan, mode=0o700, exist_ok=True)
+
+
+def run_cfs(list_path=t_list):
+    sys.argv[:] = ["copy_for_scan_batch", "nongit", t_repo, t_scan, "", list_path]
+    ns = {"__name__": "__main__"}
+    exec(cfs_code, ns)
+    return ns
+
+
+orig_open = os.open
+orig_close = os.close
+orig_fdopen = os.fdopen
+orig_warn = warnings.showwarning
+orig_argv = list(sys.argv)
+orig_stdout = sys.stdout
+
+
+def _run_sweeps():
+    # 2) Clean baseline on 3-deep a/b/c/file.txt (exact 10 os.open + 8 raw os.close, stdout == "1")
+    reset_scan()
+    b_opens = 0
+    b_closes = 0
+    before_b = open_fds()
+    buf_b = io.StringIO()
+
+    def _count_open(*a, **kw):
+        nonlocal b_opens
+        b_opens += 1
+        return orig_open(*a, **kw)
+
+    def _count_close(fd):
+        nonlocal b_closes
+        b_closes += 1
+        return orig_close(fd)
+
+    ns_b = None
+    try:
+        os.open = _count_open
+        os.close = _count_close
+        sys.stdout = buf_b
+        ns_b = run_cfs()
+    finally:
+        os.open = orig_open
+        os.close = orig_close
+        warnings.showwarning = orig_warn
+        sys.argv[:] = orig_argv
+        sys.stdout = orig_stdout
+
+    after_b = open_fds()
+    staged_file = os.path.join(t_scan, "a", "b", "c", "file.txt")
+    if after_b != before_b:
+        fail(f"baseline leaked FDs: diff={sorted(after_b - before_b)}")
+    if b_opens != 10 or b_closes != 8:
+        fail(f"baseline unexpected open/close counts: opens={b_opens} (want 10), closes={b_closes} (want 8)")
+    if buf_b.getvalue() != "1":
+        fail(f"baseline stdout expected '1', got {buf_b.getvalue()!r}")
+    if not os.path.isfile(staged_file) or open(staged_file, "rb").read() != payload_bytes:
+        fail("baseline did not stage exact a/b/c/file.txt bytes")
+
+    # 2b) Direct contract test on verbatim _safe_close captured from executed namespace:
+    #     - fd < 0 is a no-op (never calls os.close)
+    #     - OSError(EIO) is swallowed
+    #     - KeyboardInterrupt propagates (never swallowed)
+    safe_close_fn = ns_b.get("_safe_close") if isinstance(ns_b, dict) else None
+    if not callable(safe_close_fn):
+        fail("verbatim _safe_close not found in executed copy_for_scan_batch namespace")
+    sc_calls = []
+
+    def _sc_neg(fd):
+        sc_calls.append(fd)
+
+    def _sc_eio(fd):
+        sc_calls.append(fd)
+        raise OSError(errno.EIO, "simulated EIO")
+
+    def _sc_ki(fd):
+        sc_calls.append(fd)
+        raise KeyboardInterrupt("simulated KI")
+
+    try:
+        os.close = _sc_neg
+        safe_close_fn(-1)
+        if sc_calls:
+            fail(f"_safe_close(-1) unexpectedly called os.close: {sc_calls}")
+
+        os.close = _sc_eio
+        safe_close_fn(999)
+        if sc_calls != [999]:
+            fail(f"_safe_close(EIO) unexpected calls: {sc_calls}")
+
+        sc_calls.clear()
+        os.close = _sc_ki
+        ki_propagated = False
+        try:
+            safe_close_fn(999)
+        except KeyboardInterrupt:
+            ki_propagated = True
+        if not ki_propagated or sc_calls != [999]:
+            fail(f"_safe_close(KI) failed: propagated={ki_propagated} calls={sc_calls}")
+    finally:
+        os.close = orig_close
+
+    # 3) Exhaustive KeyboardInterrupt sweep over EVERY os.open (1..10) and EVERY raw os.close (1..8)
+    for kind, limit in (("open", b_opens), ("close", b_closes)):
+        for target_n in range(1, limit + 1):
+            reset_scan()
+            opens = 0
+            closes = 0
+            injected = False
+            ebadf_count = 0
+            caught_ki = False
+            before_t = open_fds()
+
+            def _inj_open(*a, **kw):
+                nonlocal opens, injected
+                opens += 1
+                if kind == "open" and opens == target_n:
+                    injected = True
+                    raise KeyboardInterrupt(f"open:{target_n}")
+                return orig_open(*a, **kw)
+
+            def _inj_close(fd):
+                nonlocal closes, injected, ebadf_count
+                closes += 1
+                try:
+                    orig_close(fd)
+                except OSError as exc:
+                    if exc.errno == errno.EBADF:
+                        ebadf_count += 1
+                    raise
+                if kind == "close" and closes == target_n:
+                    injected = True
+                    raise KeyboardInterrupt(f"close:{target_n}")
+
+            try:
+                os.open = _inj_open
+                os.close = _inj_close
+                sys.stdout = io.StringIO()
+                try:
+                    run_cfs()
+                except KeyboardInterrupt:
+                    caught_ki = True
+            finally:
+                os.open = orig_open
+                os.close = orig_close
+                warnings.showwarning = orig_warn
+                sys.argv[:] = orig_argv
+                sys.stdout = orig_stdout
+
+            after_t = open_fds()
+            if not injected:
+                fail(f"{kind} #{target_n}: injection never fired")
+            if not caught_ki:
+                fail(f"{kind} #{target_n}: KeyboardInterrupt swallowed or masked")
+            if ebadf_count != 0:
+                fail(f"{kind} #{target_n}: double-close EBADF observed ({ebadf_count})")
+            if after_t != before_t:
+                fail(f"{kind} #{target_n}: leaked FDs diff={sorted(after_t - before_t)}")
+
+    # 4) Simultaneous multi-FD nested-finally KeyboardInterrupt cascade sweep:
+    #    - fdopen #1 raises KI when ALL 6 raw FDs are live (dst_fd, leaf_fd, dst_cur_fd, cur_fd, scan_root_fd, root_fd)
+    #    - fdopen #2 raises KI after src owns leaf_fd (remaining 5 raw FDs close via nested try/finally)
+    #    - ki_close_idx == 0 injects KI on EVERY unwind os.close, proving nested try/finally closes all remaining FDs.
+    for fdopen_call, want_finally_closes in ((1, 6), (2, 5)):
+        for ki_close_idx in range(0, want_finally_closes + 1):
+            reset_scan()
+            fdopen_n = 0
+            fdopen_fired = False
+            finally_closes = 0
+            ebadf_count = 0
+            caught_ki = False
+            before_m = open_fds()
+
+            def _inj_fdopen(*a, **kw):
+                nonlocal fdopen_n, fdopen_fired
+                fdopen_n += 1
+                if fdopen_n == fdopen_call:
+                    fdopen_fired = True
+                    raise KeyboardInterrupt(f"fdopen:{fdopen_call}")
+                return orig_fdopen(*a, **kw)
+
+            def _inj_finally_close(fd):
+                nonlocal finally_closes, ebadf_count
+                try:
+                    orig_close(fd)
+                except OSError as exc:
+                    if exc.errno == errno.EBADF:
+                        ebadf_count += 1
+                    raise
+                if fdopen_fired:
+                    finally_closes += 1
+                    if ki_close_idx == 0 or finally_closes == ki_close_idx:
+                        raise KeyboardInterrupt(f"finally-close:{fdopen_call}:{finally_closes}")
+
+            try:
+                os.fdopen = _inj_fdopen
+                os.close = _inj_finally_close
+                sys.stdout = io.StringIO()
+                try:
+                    run_cfs()
+                except KeyboardInterrupt:
+                    caught_ki = True
+            finally:
+                os.fdopen = orig_fdopen
+                os.close = orig_close
+                warnings.showwarning = orig_warn
+                sys.argv[:] = orig_argv
+                sys.stdout = orig_stdout
+
+            after_m = open_fds()
+            if not fdopen_fired or not caught_ki:
+                fail(f"fdopen #{fdopen_call} (ki_close={ki_close_idx}): fired={fdopen_fired} caught_ki={caught_ki}")
+            if finally_closes != want_finally_closes:
+                fail(
+                    f"fdopen #{fdopen_call} (ki_close={ki_close_idx}): "
+                    f"finally_closes={finally_closes}, expected {want_finally_closes}"
+                )
+            if ebadf_count != 0:
+                fail(f"fdopen #{fdopen_call} (ki_close={ki_close_idx}): EBADF count={ebadf_count}")
+            if after_m != before_m:
+                fail(f"fdopen #{fdopen_call} (ki_close={ki_close_idx}): leaked FDs diff={sorted(after_m - before_m)}")
+
+    # 5) Preserved strict fail-closed leaf-symlink policy at depth 3 (in-repo a/b/c/sym.txt -> file.txt):
+    #    must raise SystemExit(1) (never skipped), zero staging, zero EBADF, zero FD leaks.
+    reset_scan()
+    before_s = open_fds()
+    ebadf_s = 0
+    exit_code_s = None
+
+    def _track_close_s(fd):
+        nonlocal ebadf_s
+        try:
+            orig_close(fd)
+        except OSError as exc:
+            if exc.errno == errno.EBADF:
+                ebadf_s += 1
+            raise
+
+    try:
+        os.close = _track_close_s
+        sys.stdout = io.StringIO()
+        try:
+            run_cfs(t_sym_list)
+        except SystemExit as exc:
+            exit_code_s = exc.code
+    finally:
+        os.close = orig_close
+        warnings.showwarning = orig_warn
+        sys.argv[:] = orig_argv
+        sys.stdout = orig_stdout
+
+    after_s = open_fds()
+    if exit_code_s != 1:
+        fail(f"depth-3 in-repo leaf-symlink expected SystemExit(1), got {exit_code_s!r}")
+    if os.path.lexists(os.path.join(t_scan, "a", "b", "c", "sym.txt")):
+        fail("depth-3 in-repo leaf-symlink unexpectedly staged a/b/c/sym.txt")
+    if ebadf_s != 0 or after_s != before_s:
+        fail(f"depth-3 in-repo leaf-symlink FD cleanup error: ebadf={ebadf_s} diff={sorted(after_s - before_s)}")
+
+
+_run_sweeps()
+PY
+
+run_adv none 45 "$FX_DIR" "$out_f" "$err_f" \
+  "PATH=/usr/bin:/bin" \
+  -- "$REAL_PYTHON3" -I -B -- "$fd_driver" "$fd_dir" "$CI_LOCAL"
+(( LAST_RC == 0 )) || fail "20.1 KeyboardInterrupt _safe_close() raw-FD ownership sweep failed (rc=$LAST_RC): $(cat -- "$err_f")"
+rm -rf -- "$fd_driver" "$fd_dir"
+
+# 20.2 Comprehensive ast.parse() + compile() + structural invariant audit across ci-local.sh & test-ci-local.sh
+local ast_driver="$FX_DIR/sec20-ast-audit.py"
+cat > "$ast_driver" <<'PY'
+import ast
+import re
+import sys
+
+ci_local, test_script = sys.argv[1], sys.argv[2]
+
+
+def die(msg):
+    sys.stderr.write(f"20.2 audit failure: {msg}\n")
+    sys.exit(1)
+
+
+text = open(ci_local, encoding="utf-8").read()
+lines = text.splitlines()
+
+# 1. Post-startup static builtin unset -v -- CDPATH block includes all _fleet_ci_*, _mk_*, _py_rc, TMP, TEMP.
+m_static = re.search(r"^builtin unset -v -- CDPATH(?:[^\n]*\\\n)*[^\n]*$", text, re.M)
+if not m_static:
+    die("ci-local.sh: missing post-startup static builtin unset -v -- CDPATH block")
+for var_name in (
+    "TMP", "TEMP",
+    "_mk_dir", "_mk_rc", "_mk_canon", "_py_rc",
+    "_fleet_ci_fd0", "_fleet_ci_fd1", "_fleet_ci_fd2", "_fleet_ci_fd2_closed",
+    "_fleet_ci_fn", "_fleet_ci_env", "_fleet_ci_env_bin",
+):
+    if not re.search(rf"\b{re.escape(var_name)}\b", m_static.group(0)):
+        die(f"ci-local.sh: post-startup static unset block missing {var_name}")
+
+# 2. Per-site proximity check on EVERY GIT_BIN="$(resolve_nonshim git)" site + run_gitleaks_git().
+git_sites = [i for i, l in enumerate(lines) if 'GIT_BIN="$(resolve_nonshim git)"' in l]
+if len(git_sites) != 1:
+    die(f"ci-local.sh: expected exactly 1 resolve_nonshim git site, found {len(git_sites)}")
+for idx_l in git_sites:
+    window = "\n".join(lines[idx_l : min(len(lines), idx_l + 3)])
+    if '[[ -n "$GIT_BIN" && "$GIT_BIN" == /*/* ]]' not in window:
+        die(f"ci-local.sh:{idx_l + 1}: missing GIT_BIN /*/* guard next to resolve_nonshim git")
+m_rg = re.search(r"^run_gitleaks_git\(\)\s*\{.*?^\}", text, re.M | re.S)
+if not m_rg or '[[ -n "$GIT_BIN" && "$GIT_BIN" == /*/* ]]' not in m_rg.group(0):
+    die("ci-local.sh: run_gitleaks_git() missing GIT_BIN /*/* guard")
+
+# 3. Exact 2 bidirectional _mk_dir repo-overlap guards + scoped umask restoration audit across Sites 1 & 2.
+bidir_matches = re.findall(r'\|\| "\$REPO_DIR" == "\$_mk_dir/"\*', text)
+if len(bidir_matches) != 2:
+    die(f"ci-local.sh: expected exactly 2 bidirectional _mk_dir repo-overlap guards, found {len(bidir_matches)}")
+if len(re.findall(r"builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc\b", text)) != 2:
+    die("ci-local.sh: expected both mktemp sites to unset _mk_dir _mk_rc _mk_canon _py_rc")
+
+# Site 1 (CI_TMPDIR): umask "$old_umask" restored immediately after mktemp -d before any error branch.
+s1_start = text.find('"$cache_canon/nfglyph-ci.XXXXXX"')
+s1_end = text.find('CI_TMPDIR="$_mk_dir"', s1_start if s1_start >= 0 else 0)
+if s1_start < 0 or s1_end < 0:
+    die("ci-local.sh: unable to locate Site 1 CI_TMPDIR mktemp slice")
+s1_slice = text[s1_start:s1_end]
+s1_lines = s1_slice.splitlines()
+if len(s1_lines) < 2 or s1_lines[1].strip() != 'umask "$old_umask"':
+    die(f"ci-local.sh: Site 1 must restore umask immediately after mktemp, got: {s1_lines[:3]!r}")
+if '|| "$REPO_DIR" == "$_mk_dir/"*' not in s1_slice:
+    die("ci-local.sh: Site 1 slice missing bidirectional repo-overlap guard")
+
+# Site 2 (CI_WORK, 4 error branches): every error branch inside umask 077 region immediately precedes die/exit with umask "$old_umask".
+s2_start = text.find('"$BASE_TMPDIR/nfglyph-work.XXXXXX"')
+s2_end = text.find('CI_WORK="$_mk_dir"', s2_start if s2_start >= 0 else 0)
+if s2_start < 0 or s2_end < 0:
+    die("ci-local.sh: unable to locate Site 2 CI_WORK mktemp slice")
+s2_slice = text[s2_start:s2_end]
+s2_lines = s2_slice.splitlines()
+err_branches = 0
+for idx_s, s_line in enumerate(s2_lines):
+    s_strip = s_line.strip()
+    if s_strip.startswith(("die ", "exit ")):
+        err_branches += 1
+        if idx_s == 0 or s2_lines[idx_s - 1].strip() != 'umask "$old_umask"':
+            die(f"ci-local.sh: Site 2 (CI_WORK) error branch missing preceding umask restore before: {s_strip}")
+if err_branches != 4:
+    die(f"ci-local.sh: Site 2 (CI_WORK) expected 4 umask-restoring error branches, found {err_branches}")
+if '|| "$REPO_DIR" == "$_mk_dir/"*' not in s2_slice:
+    die("ci-local.sh: Site 2 (CI_WORK) slice missing bidirectional repo-overlap guard")
+
+# 4. Zero unguarded >&2 diagnostics across scripts/ci-local.sh.
+for lineno, line in enumerate(lines, 1):
+    stripped = line.lstrip()
+    if stripped.startswith("#") or ">&2" not in line:
+        continue
+    if re.search(r"\b9>&2\b|\{_fleet_ci_fd2\}>&2|2>&1|2>&-|exec 2>&", line):
+        continue
+    if not re.search(r"\|\|\s*(builtin\s+)?true\b", line):
+        die(f"ci-local.sh:{lineno}: unguarded >&2 diagnostic: {line.strip()}")
+
+# 5. Complete extraction of ALL 3 inline Python blocks: ast.parse(), compile(), AST checks for
+#    zero sys.stderr & zero string exit/SystemExit, uniform warnings.showwarning before sys.argv,
+#    and _safe_close / swap-before-close / nested-finally / strict fail-closed O_NOFOLLOW audit.
+py_matches = []
+for m in re.finditer(r"<<'PY'[^\n]*\n(.*?)\nPY(?=\n|\Z)", text, re.S):
+    py_matches.append((m.start(), "PY", m.group(1)))
+for m in re.finditer(r"-I -B -c(?:\s*\\\n)?\s+'(.*?)'", text, re.S):
+    py_matches.append((m.start(), "-c", m.group(1)))
+py_matches.sort(key=lambda item: item[0])
+inv_count = len(re.findall(r'"\$PYTHON3_BIN"\s+-I\s+-B\b', text))
+if len(py_matches) != 3 or len(py_matches) != inv_count:
+    die(f"ci-local.sh: inline Python block mismatch (extracted={len(py_matches)}, expected=3, invocations={inv_count})")
+if any(tag == "-c" for _, tag, _ in py_matches):
+    die("ci-local.sh: unexpected -I -B -c inline Python invocation")
+
+open_blocks = 0
+for idx, (_, tag, block) in enumerate(py_matches, 1):
+    try:
+        tree = ast.parse(block, filename=f"ci-local.sh#py{idx}:{tag}")
+        compile(block, f"ci-local.sh#py{idx}:{tag}", "exec")
+    except SyntaxError as exc:
+        die(f"ci-local.sh inline Python block #{idx} ({tag}) SyntaxError: {exc}")
+    if "sys.stderr" in block:
+        die(f"ci-local.sh: inline Python block #{idx} ({tag}) references sys.stderr")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "stderr":
+            die(f"ci-local.sh: inline Python block #{idx} ({tag}) accesses .stderr attribute in AST")
+        if isinstance(node, ast.Call):
+            fn_name = ""
+            if isinstance(node.func, ast.Name):
+                fn_name = node.func.id
+            elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                fn_name = f"{node.func.value.id}.{node.func.attr}"
+            if fn_name in ("sys.exit", "SystemExit"):
+                if node.args and not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, int)):
+                    die(f"ci-local.sh: inline Python block #{idx} ({tag}) non-int {fn_name}() argument in AST")
+    if "os.write(2," not in block:
+        die(f"ci-local.sh: inline Python block #{idx} ({tag}) missing direct os.write(2, ...)")
+    hook_pos = block.find("warnings.showwarning = _showwarning")
+    if hook_pos < 0:
+        die(f"ci-local.sh: inline Python block #{idx} ({tag}) missing warnings.showwarning = _showwarning")
+    if "sys.argv" in block[:hook_pos]:
+        die(f"ci-local.sh: inline Python block #{idx} ({tag}) accesses sys.argv before warnings.showwarning hook")
+    if "os.open(" in block:
+        open_blocks += 1
+        m_sc = re.search(
+            r"def _safe_close\(fd\):\n\s+if fd >= 0:\n\s+try:\n\s+os\.close\(fd\)\n\s+except OSError:\n\s+pass",
+            block,
+        )
+        if not m_sc:
+            die(f"ci-local.sh: os.open() block #{idx} ({tag}) missing OSError-only def _safe_close(fd)")
+        if block.count("os.close(") != 1:
+            die(f"ci-local.sh: os.open() block #{idx} ({tag}) has {block.count('os.close(')} raw os.close( calls (expected 1)")
+        if re.search(r"(?:os\.close|_safe_close)\((cur_fd|dst_cur_fd)\)\s*\n\s*\1\s*=\s*next_", block):
+            die(f"ci-local.sh: os.open() block #{idx} ({tag}) contains forbidden close-before-swap pattern")
+        if "O_NOFOLLOW" not in block or "leaf_fd = os.open(parts[-1], leaf_flags, dir_fd=cur_fd)" not in block:
+            die(f"ci-local.sh: os.open() block #{idx} ({tag}) missing strict O_NOFOLLOW leaf open")
+        if "S_ISLNK(st_leaf.st_mode)" in block or "return False" in block:
+            die(f"ci-local.sh: os.open() block #{idx} ({tag}) must preserve nfglyph strict fail-closed leaf-symlink policy")
+        if 'heavy_nested_dirs = {".git", "node_modules"}' not in block:
+            die(f"ci-local.sh: os.open() block #{idx} ({tag}) missing heavy_nested_dirs = {{'.git', 'node_modules'}}")
+
+if open_blocks != 1:
+    die(f"ci-local.sh: expected exactly 1 os.open() block, found {open_blocks}")
+
+# 6. Self-hardened scripts/test-ci-local.sh header audit (first 200 lines; preserves TMPDIR & _NFGLYPH_CI_ACTIVE_REPO).
+test_text = open(test_script, encoding="utf-8").read()
+test_head = "\n".join(test_text.splitlines()[:200])
+for needle in (
+    "POSIXLY_CORRECT=1",
+    "unset -f -- unset builtin command compgen read set true : shopt export exec break",
+    "/proc/self/fdinfo/2",
+    "builtin break",
+    "builtin export -n -- IFS",
+    'done < <("$_fleet_ci_env_bin" -0)',
+    "export PYTHONDONTWRITEBYTECODE=1",
+    "printf 'FAIL: missing or symlinked test script: %s\\n' \"$SCRIPT_SOURCE\" >&2 || true",
+    "printf 'FAIL: %s\\n' \"$1\" >&2 || true",
+):
+    if needle not in test_head:
+        die(f"test-ci-local.sh: missing self-hardening guard in header: {needle}")
+m_test_static = re.search(r"^builtin unset -v -- CDPATH(?:[^\n]*\\\n)*[^\n]*$", test_head, re.M)
+if not m_test_static:
+    die("test-ci-local.sh: missing post-startup static builtin unset -v -- CDPATH block")
+for var_name in (
+    "TMP", "TEMP",
+    "_fleet_ci_fd0", "_fleet_ci_fd1", "_fleet_ci_fd2", "_fleet_ci_fd2_closed",
+    "_fleet_ci_fn", "_fleet_ci_env", "_fleet_ci_env_bin",
+):
+    if not re.search(rf"\b{re.escape(var_name)}\b", m_test_static.group(0)):
+        die(f"test-ci-local.sh: post-startup static unset block missing {var_name}")
+for preserved_var in ("TMPDIR", "_NFGLYPH_CI_ACTIVE_REPO"):
+    if re.search(rf"\b{re.escape(preserved_var)}\b", m_test_static.group(0)):
+        die(f"test-ci-local.sh: post-startup static unset block must NOT unset {preserved_var}")
+for env_diag in (
+    "ERROR [test-ci-local]: required env binary not found for residual BASH_FUNC_* check",
+    "ERROR [test-ci-local]: refusing residual BASH_FUNC_* environment variable:",
+):
+    m = re.search(re.escape(env_diag) + r"[^\n]*", test_head)
+    if not m or ">&2 || builtin true" not in m.group(0):
+        die(f"test-ci-local.sh: unguarded startup diagnostic: {env_diag}")
+PY
+
+run_adv none 30 "$FX_DIR" "$out_f" "$err_f" \
+  "PATH=/usr/bin:/bin" \
+  -- "$REAL_PYTHON3" -I -B -- "$ast_driver" "$CI_LOCAL" "$ROOT/scripts/test-ci-local.sh"
+(( LAST_RC == 0 )) || fail "20.2 AST/structural invariant audit failed (rc=$LAST_RC): $(cat -- "$err_f")"
+rm -f -- "$ast_driver"
+
+pass "BaseException/KeyboardInterrupt _safe_close() raw-FD ownership & multi-FD finally sweep, depth-3 fail-closed leaf-symlink check, and ast.parse()/structural audit"
+}
+
+# Run the 20 disjoint fixture groups with modest bounded concurrency (default 2
 # workers to stay OOM-safe on 4-core / 5.7 GiB hosts) and deterministic output.
 # Each worker executes directly under `set -euo pipefail`, forwards signals to
 # its active child process, and writes a `.ok` sentinel ONLY after full completion.
-GROUP_ORDER=(17 16 15 13 12 10 14 11 6 8 5 4 2 7 3 1 9)
-GROUP_PRINT_ORDER=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)
+GROUP_ORDER=(17 16 15 18 20 19 13 12 10 14 11 6 8 5 4 2 7 3 1 9)
+GROUP_PRINT_ORDER=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)
 declare -A GROUP_PID=()
 declare -A PID_RC=()
 
@@ -4266,5 +5517,5 @@ if [[ -n "$NEW_TMP_NF" ]]; then
   printf 'Leaked /tmp/nfglyph* entries:\n%s\n' "$NEW_TMP_NF" >&2 || true
   fail "leaked /tmp/nfglyph* temporary directory detected"
 fi
-(( PASS_COUNT == 17 )) || fail "expected 17 passing regression groups, got $PASS_COUNT"
+(( PASS_COUNT == 20 )) || fail "expected 20 passing regression groups, got $PASS_COUNT"
 printf '\nALL %d NFGLYPH CI-LOCAL REGRESSION GROUPS PASSED\n' "$PASS_COUNT"
